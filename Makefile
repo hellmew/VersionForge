@@ -8,9 +8,9 @@ ifeq ($(strip $(DEVKITPRO)),)
 $(error "Please set DEVKITPRO in your environment. export DEVKITPRO=/opt/devkitpro")
 endif
 
-APP_TITLE	:=	VersionForge
+APP_TITLE	:=	VersionForge+ NSP (Dump & Install)
 APP_AUTHOR	:=	Amalox
-APP_VERSION := 2.7.1
+APP_VERSION := 2.7.1-NSP-D/I
 
 # Use libounce for Switch 2 NRO, fall back to libnx for dev builds
 ifneq ($(wildcard $(DEVKITPRO)/libounce/switch2_rules),)

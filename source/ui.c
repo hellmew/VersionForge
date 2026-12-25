@@ -333,11 +333,11 @@ static void draw_header(void) {
     fill_rect(0, HEADER_H - 1, FB_W, 1, BORDER_COLOR);
     int baseline = baseline_for_center(HEADER_H / 2);
 
-    const char *version = "v" APP_VERSION;
+    const char *version = "v2.7.1 | NSP Dump & Install";
     int vw = text_width(version, version + strlen(version));
     draw_cstr(FB_W - MARGIN_X - vw, baseline, version, MUTED_COLOR, FB_W);
 
-    const char *app = "VersionForge";
+    const char *app = "VersionForge + NSP";
     int x = MARGIN_X;
     u32 c = ACCENT_COLOR;
     x = draw_text(x, baseline, app, app + strlen(app), &c, ACCENT_COLOR, FB_W);
