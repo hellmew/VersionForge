@@ -1611,9 +1611,39 @@ static size_t build_cnmt_xml(char *out, size_t cap, u64 application_id, const Up
     return pos;
 }
 
+// Builds a clean ASCII-safe filename stem for .nsp files (converts typographic apostrophes
+// and dashes so Windows/MTP/FAT tools never show garbled multibyte characters).
+static void safe_nsp_name(const char *name, char *out, size_t out_size) {
+    size_t n = 0, max = out_size - 1 < 64 ? out_size - 1 : 64;
+    const unsigned char *p = (const unsigned char *)name;
+    while (*p && n < max) {
+        if (p[0] == 0xE2 && p[1] == 0x80 && (p[2] == 0x98 || p[2] == 0x99)) {
+            out[n++] = '\'';
+            p += 3;
+            continue;
+        }
+        if (p[0] == 0xE2 && p[1] == 0x80 && (p[2] == 0x93 || p[2] == 0x94)) {
+            out[n++] = '-';
+            p += 3;
+            continue;
+        }
+        unsigned char c = *p++;
+        if (c < 0x20 || c >= 0x7F || strchr("\\/*?\"<>|", c)) continue;
+        if (c == ':') {
+            if (n + 2 > max) break;
+            out[n++] = ' ';
+            out[n++] = '-';
+            continue;
+        }
+        out[n++] = (char)c;
+    }
+    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '.')) n--;
+    out[n] = '\0';
+}
+
 static void update_nsp_path(const UpdateEntry *entry, const char *game_name, char *out, size_t out_size) {
     char safe[72] = "";
-    if (game_name) safe_folder_name(game_name, safe, sizeof(safe));
+    if (game_name) safe_nsp_name(game_name, safe, sizeof(safe));
     if (safe[0])
         snprintf(out, out_size, UPDATE_FILES_PATH "/%s [%016lX][v%u].nsp",
             safe, entry->key.id, entry->key.version);
@@ -1731,8 +1761,12 @@ Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, con
     snprintf(fs_part, sizeof(fs_part), "%.760s.part", fs_path);
 
     fsFsDeleteFile(sd, fs_part);
-    rc = fsFsCreateFile(sd, fs_part, (s64)total_nsp_size,
-        total_nsp_size >= 0xFFFFFFFFULL ? FsCreateOption_BigFile : 0);
+    // Prefer a normal single flat file (works for any size on exFAT and is visible over MTP/PC).
+    // Fall back to FsCreateOption_BigFile (concatenation split file) only if the filesystem
+    // rejects >= 4 GiB flat files (FAT32).
+    rc = fsFsCreateFile(sd, fs_part, (s64)total_nsp_size, 0);
+    if (R_FAILED(rc) && total_nsp_size >= 0xFFFFFFFFULL)
+        rc = fsFsCreateFile(sd, fs_part, (s64)total_nsp_size, FsCreateOption_BigFile);
 
     FsFile f;
     bool file_open = false;
