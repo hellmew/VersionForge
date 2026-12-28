@@ -39,7 +39,7 @@ static inline bool dlc_belongs_to(u64 dlc_id, u64 application_id) {
 #define INSTALL_STEP_LABEL "Installing from your SD card"
 #define SAVE_UPDATE_STEP_LABEL "Saving the update (.nsp) to your SD card"
 #define SAVE_GAME_STEP_LABEL "Saving the base game (.nsp) to your SD card"
-#define SAVE_DLC_STEP_LABEL "Saving the DLC to your SD card"
+#define SAVE_DLC_STEP_LABEL "Saving the DLC (.nsp) to your SD card"
 
 // Returned by content_restore_update when the target storage is too full.
 #define CONTENT_RC_NO_SPACE MAKERESULT(Module_Libnx, 4000)
@@ -131,12 +131,11 @@ Result content_base_size(u64 application_id, u64 *out_bytes, bool *out_compacted
 
 // The game's DLC installed on the console (system memory and SD card).
 Result content_list_dlc(u64 application_id, UpdateList *out);
-// Copies one installed DLC to DLC_FILES_PATH/<game name> [<DLC ID>] v<version>/ (without the
-// name when game_name is NULL) as its .nca files and .cnmt.nca, the unzipped layout
-// content_install_update reads. For common-ticket DLC, also attempts to export .tik + .cert
-// from ES into the same folder so it can be installed on another console.
-// out_tik_state (optional): 0 = not common, 1 = .tik+.cert exported, 2 = .tik only, -1 = ES error.
-Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done, u64 total,
+// Saves one installed DLC as a single .nsp (PFS0) file in DLC_FILES_PATH/ without removing it.
+// For common-ticket DLC, also attempts to embed <rights_id>.tik + .cert from ES inside the .nsp
+// so it can be installed on another console.
+// out_tik_state (optional): 0 = not common, 1 = .tik+.cert embedded, 2 = .tik only, -1 = ES error.
+Result content_save_dlc(u64 application_id, const UpdateEntry *dlc, const char *game_name,
                         int *out_tik_state, Result *out_tik_rc);
 // A saved update's folder, its size, and deleting it (with the game's folder once no saved
 // update is left in it).

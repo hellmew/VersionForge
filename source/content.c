@@ -438,7 +438,11 @@ static Result copy_content(Storage *s, const NcmContentId *cid, const char *path
     snprintf(fs_part, sizeof(fs_part), "%.760s.part", fs_path);
 
     fsFsDeleteFile(sd, fs_part);  // left over from a copy that stopped
-    rc = fsFsCreateFile(sd, fs_part, size, size >= 0xFFFFFFFFLL ? FsCreateOption_BigFile : 0);
+    // Prefer a normal single flat file (works for any size on exFAT and stays visible over MTP).
+    // Fall back to FsCreateOption_BigFile only when the filesystem rejects >= 4 GiB flat files (FAT32).
+    rc = fsFsCreateFile(sd, fs_part, size, 0);
+    if (R_FAILED(rc) && size >= 0xFFFFFFFFLL)
+        rc = fsFsCreateFile(sd, fs_part, size, FsCreateOption_BigFile);
     if (R_FAILED(rc)) return rc;
     FsFile f;
     rc = fsFsOpenFile(sd, fs_part, FsOpenMode_Write, &f);
@@ -1121,30 +1125,21 @@ u8 content_dlc_ticket_kind(u64 dlc_id, u8 out_rights_id[16]) {
     return found;
 }
 
-// Attempts to export a common ticket (.tik + .cert) from ES into dir.
-// Returns: 1 = .tik + .cert saved, 2 = .tik only saved, -1 = ES error (stored in *out_rc).
-static int es_export_common_ticket(const u8 rights_id[RIGHTS_ID_SIZE], const char *dir, Result *out_rc) {
+// Reads a common ticket (.tik and optionally .cert) from ES into newly allocated buffers.
+// Returns: 1 = .tik + .cert read, 2 = .tik only read, -1 = ES error (stored in *out_rc).
+static int es_read_common_ticket(const u8 rights_id[RIGHTS_ID_SIZE],
+                                 u8 **out_tik, size_t *out_tik_size,
+                                 u8 **out_cert, size_t *out_cert_size,
+                                 Result *out_rc) {
+    *out_tik = NULL;  *out_tik_size = 0;
+    *out_cert = NULL; *out_cert_size = 0;
     if (out_rc) *out_rc = 0;
+
     Service es;
     Result rc = smGetService(&es, "es");
     if (R_FAILED(rc)) {
         if (out_rc) *out_rc = rc;
         return -1;
-    }
-
-    char rid_hex[33];
-    for (int b = 0; b < RIGHTS_ID_SIZE; b++)
-        snprintf(rid_hex + b * 2, 3, "%02x", rights_id[b]);
-
-    char tik_path[640], cert_path[640];
-    snprintf(tik_path, sizeof(tik_path), "%s/%s.tik", dir, rid_hex);
-    snprintf(cert_path, sizeof(cert_path), "%s/%s.cert", dir, rid_hex);
-
-    struct stat st_t, st_c;
-    if (stat(tik_path, &st_t) == 0 && st_t.st_size > 0 &&
-        stat(cert_path, &st_c) == 0 && st_c.st_size > 0) {
-        serviceClose(&es);
-        return 1;
     }
 
     struct { u8 c[RIGHTS_ID_SIZE]; } rid;
@@ -1169,13 +1164,10 @@ static int es_export_common_ticket(const u8 rights_id[RIGHTS_ID_SIZE], const cha
                 });
             if (R_SUCCEEDED(rc) && got.tik_size > 0 && got.tik_size <= sizes.tik_size &&
                 got.cert_size > 0 && got.cert_size <= sizes.cert_size) {
-                Result w1 = write_file(tik_path, tik, (size_t)got.tik_size);
-                Result w2 = write_file(cert_path, cert, (size_t)got.cert_size);
-                free(tik); free(cert);
                 serviceClose(&es);
-                if (R_SUCCEEDED(w1) && R_SUCCEEDED(w2)) return 1;
-                if (out_rc) *out_rc = R_FAILED(w1) ? w1 : w2;
-                return -1;
+                *out_tik = tik;   *out_tik_size = (size_t)got.tik_size;
+                *out_cert = cert; *out_cert_size = (size_t)got.cert_size;
+                return 1;
             }
         } else {
             rc = RC_NO_MEM;
@@ -1194,12 +1186,9 @@ static int es_export_common_ticket(const u8 rights_id[RIGHTS_ID_SIZE], const cha
                 .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
                 .buffers = { { tik, (size_t)tik_sz } });
             if (R_SUCCEEDED(rc2) && got_sz > 0 && got_sz <= tik_sz) {
-                Result w = write_file(tik_path, tik, (size_t)got_sz);
-                free(tik);
                 serviceClose(&es);
-                if (R_SUCCEEDED(w)) return 2;
-                if (out_rc) *out_rc = w;
-                return -1;
+                *out_tik = tik; *out_tik_size = (size_t)got_sz;
+                return 2;
             }
             free(tik);
         }
@@ -1648,86 +1637,8 @@ Result content_list_dlc(u64 application_id, UpdateList *out) {
     return out->count > 0 ? 0 : last;
 }
 
-// "<game name> [<DLC ID>] v<version>", the way PC files are often named, or
-// "<DLC ID> v<version>" without a name.
-static void dlc_save_dir(const UpdateEntry *dlc, const char *game_name, char *out, size_t out_size) {
-    char safe[72] = "";
-    if (game_name) safe_folder_name(game_name, safe, sizeof(safe));
-    if (safe[0])
-        snprintf(out, out_size, DLC_FILES_PATH "/%s [%016lX] v%u", safe, dlc->key.id, dlc->key.version);
-    else
-        snprintf(out, out_size, DLC_FILES_PATH "/%016lX v%u", dlc->key.id, dlc->key.version);
-}
-
-Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done, u64 total,
-                        int *out_tik_state, Result *out_tik_rc) {
-    if (out_tik_state) *out_tik_state = 0;
-    if (out_tik_rc) *out_tik_rc = 0;
-    Storage *s = get_storage(dlc->storage);
-    if (!s) return RC_NOT_FOUND;
-
-    NcmContentInfo infos[MAX_CONTENT_INFOS];
-    s32 count = 0;
-    Result rc = ncmContentMetaDatabaseListContentInfo(&s->db, &count, infos, MAX_CONTENT_INFOS, &dlc->key, 0);
-    if (R_FAILED(rc)) return rc;
-
-    // The folder 2.6.0 used (no name) counts as saved too.
-    char dirs[2][160], name[64], path[640];
-    dlc_save_dir(dlc, game_name, dirs[0], sizeof(dirs[0]));
-    dlc_save_dir(dlc, NULL, dirs[1], sizeof(dirs[1]));
-    const char *dir = dirs[0];
-
-    u8 rights_id[RIGHTS_ID_SIZE] = {0};
-    u8 tik_kind = content_dlc_ticket_kind(dlc->key.id, rights_id);
-
-    // The .cnmt.nca goes last: VersionForge only offers a folder that has one, so a copy
-    // that stops halfway is never offered for installing. Without one it couldn't be installed.
-    bool has_meta = false;
-    for (s32 i = 0; i < count; i++) {
-        if (infos[i].content_type != NcmContentType_Meta) continue;
-        has_meta = true;
-        nca_name(&infos[i].content_id, name, sizeof(name));
-        for (int d = 0; d < 2; d++) {
-            snprintf(path, sizeof(path), "%s/%.32s.cnmt.nca", dirs[d], name);
-            struct stat st;
-            if (stat(path, &st) == 0) {
-                if (tik_kind == TICKET_COMMON) {
-                    Result trc = 0;
-                    int ts = es_export_common_ticket(rights_id, dirs[d], &trc);
-                    if (out_tik_state) *out_tik_state = ts;
-                    if (out_tik_rc) *out_tik_rc = trc;
-                }
-                return CONTENT_RC_ALREADY_SAVED;
-            }
-        }
-    }
-    if (!has_meta) return RC_NOT_FOUND;
-
-    ensure_dirs(dir);
-    u8 *buf = malloc(NCA_READ_BUFFER_SIZE);
-    if (!buf) return RC_NO_MEM;
-    for (int pass = 0; pass < 2 && R_SUCCEEDED(rc); pass++) {
-        for (s32 i = 0; i < count && R_SUCCEEDED(rc); i++) {
-            bool is_meta = infos[i].content_type == NcmContentType_Meta;
-            if (is_meta != (pass == 1)) continue;
-            nca_name(&infos[i].content_id, name, sizeof(name));
-            snprintf(path, sizeof(path), "%s/%.32s%s", dir, name, is_meta ? ".cnmt.nca" : ".nca");
-            rc = copy_content(s, &infos[i].content_id, path, buf, done, total, SAVE_DLC_STEP_LABEL);
-        }
-    }
-    free(buf);
-
-    if (R_SUCCEEDED(rc) && tik_kind == TICKET_COMMON) {
-        Result trc = 0;
-        int ts = es_export_common_ticket(rights_id, dir, &trc);
-        if (out_tik_state) *out_tik_state = ts;
-        if (out_tik_rc) *out_tik_rc = trc;
-    }
-    return rc;
-}
-
 // ---------------------------------------------------------------------------
-// Saving an installed update as a single .nsp (PFS0) to UPDATE_FILES_PATH/
+// Saving installed titles (updates, base games, DLC) as single .nsp (PFS0) files
 // ---------------------------------------------------------------------------
 
 typedef struct {
@@ -1774,6 +1685,9 @@ static size_t build_cnmt_xml(char *out, size_t cap, u64 application_id, const Nc
                              const NcmContentInfo *infos, const s64 *sizes,
                              const u8 hashes[][SHA256_HASH_SIZE], s32 count) {
     const bool is_app = key->type == NcmContentMetaType_Application;
+    const char *meta_type = is_app ? "Application"
+                          : key->type == NcmContentMetaType_AddOnContent ? "AddOnContent"
+                          : "Patch";
     size_t pos = 0;
     int n = snprintf((out && cap > pos) ? out + pos : NULL, cap > pos ? cap - pos : 0,
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
@@ -1781,7 +1695,7 @@ static size_t build_cnmt_xml(char *out, size_t cap, u64 application_id, const Nc
         "  <Type>%s</Type>\n"
         "  <Id>0x%016lx</Id>\n"
         "  <Version>%u</Version>\n",
-        is_app ? "Application" : "Patch",
+        meta_type,
         (unsigned long)key->id, key->version);
     if (n < 0) return 0;
     pos += (size_t)n;
@@ -1846,8 +1760,12 @@ static void safe_nsp_name(const char *name, char *out, size_t out_size) {
         }
         out[n++] = (char)c;
     }
-    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '.')) n--;
+    while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '.' || out[n - 1] == '-')) n--;
     out[n] = '\0';
+    bool has_alpha = false;
+    for (size_t i = 0; i < n; i++)
+        if ((out[i] >= 'A' && out[i] <= 'Z') || (out[i] >= 'a' && out[i] <= 'z')) { has_alpha = true; break; }
+    if (!has_alpha) out[0] = '\0';
 }
 
 static void title_nsp_path(const char *dest_dir, const NcmContentMetaKey *key, const char *game_name,
@@ -1866,10 +1784,13 @@ static void title_nsp_path(const char *dest_dir, const NcmContentMetaKey *key, c
 
 static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMetaKey *key,
                              const char *dest_dir, const char *game_name, const char *step_label,
-                             bool allow_compacted, char *out_path, size_t out_path_size,
-                             bool *out_compacted) {
+                             bool allow_compacted, bool embed_common_tik,
+                             char *out_path, size_t out_path_size,
+                             bool *out_compacted, int *out_tik_state, Result *out_tik_rc) {
     if (out_path && out_path_size) out_path[0] = '\0';
     if (out_compacted) *out_compacted = false;
+    if (out_tik_state) *out_tik_state = 0;
+    if (out_tik_rc) *out_tik_rc = 0;
     if (!s) return RC_NOT_FOUND;
 
     char nsp_path[256];
@@ -1901,14 +1822,30 @@ static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMet
         }
     }
 
+    // For common-ticket DLC, attempt to read .tik + .cert from ES so they can be embedded in the .nsp.
+    u8 *tik_buf = NULL, *cert_buf = NULL;
+    size_t tik_size = 0, cert_size = 0;
+    char rid_hex[33] = "";
+    if (embed_common_tik) {
+        u8 rights_id[RIGHTS_ID_SIZE] = {0};
+        if (content_dlc_ticket_kind(key->id, rights_id) == TICKET_COMMON) {
+            for (int b = 0; b < RIGHTS_ID_SIZE; b++)
+                snprintf(rid_hex + b * 2, 3, "%02x", rights_id[b]);
+            Result trc = 0;
+            int ts = es_read_common_ticket(rights_id, &tik_buf, &tik_size, &cert_buf, &cert_size, &trc);
+            if (out_tik_state) *out_tik_state = ts;
+            if (out_tik_rc) *out_tik_rc = trc;
+        }
+    }
+
     NcmContentInfo all_infos[MAX_CONTENT_INFOS];
     s32 all_count = 0;
     Result rc = ncmContentMetaDatabaseListContentInfo(&s->db, &all_count, all_infos, MAX_CONTENT_INFOS, key, 0);
-    if (R_FAILED(rc)) { free(mr_buf); return rc; }
+    if (R_FAILED(rc)) { free(mr_buf); free(tik_buf); free(cert_buf); return rc; }
 
     NcmContentInfo infos[MAX_CONTENT_INFOS];
     s64 sizes[MAX_CONTENT_INFOS];
-    char names[MAX_CONTENT_INFOS + 2][48];
+    char names[MAX_CONTENT_INFOS + 4][48];
     s32 nca_count = 0;
     s32 meta_idx = -1;
     u64 total_nca_bytes = 0;
@@ -1918,13 +1855,13 @@ static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMet
         bool has = false;
         if (R_FAILED(ncmContentStorageHas(&s->cs, &has, &all_infos[i].content_id)) || !has) {
             if (allow_compacted) continue;
-            free(mr_buf);
+            free(mr_buf); free(tik_buf); free(cert_buf);
             return RC_NOT_FOUND;
         }
         s64 sz = 0;
         rc = ncmContentStorageGetSizeFromContentId(&s->cs, &sz, &all_infos[i].content_id);
-        if (R_FAILED(rc)) { free(mr_buf); return rc; }
-        if (sz <= 0) { free(mr_buf); return RC_IO; }
+        if (R_FAILED(rc)) { free(mr_buf); free(tik_buf); free(cert_buf); return rc; }
+        if (sz <= 0) { free(mr_buf); free(tik_buf); free(cert_buf); return RC_IO; }
 
         char base[64];
         nca_name(&all_infos[i].content_id, base, sizeof(base));
@@ -1936,33 +1873,46 @@ static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMet
         total_nca_bytes += (u64)sz;
         nca_count++;
     }
-    if (meta_idx < 0 || nca_count == 0) { free(mr_buf); return RC_NOT_FOUND; }
+    if (meta_idx < 0 || nca_count == 0) { free(mr_buf); free(tik_buf); free(cert_buf); return RC_NOT_FOUND; }
     if (out_compacted) *out_compacted = compacted;
 
-    // Append <meta_id>.cnmt.xml (and meta_record.bin for Compacted bases) to the PFS0 container.
-    s32 extra_files = 1;
+    // Extra entries appended after the NCAs: .cnmt.xml, optional meta_record.bin, optional .tik/.cert.
+    const size_t xml_size = build_cnmt_xml(NULL, 0, application_id, key, infos, sizes, NULL, nca_count);
+    if (xml_size == 0 || xml_size > 256 * 1024) { free(mr_buf); free(tik_buf); free(cert_buf); return RC_IO; }
+
+    u64 extra_sizes[4] = {0};
+    s32 extra_files = 0;
     char meta_base[64];
     nca_name(&infos[meta_idx].content_id, meta_base, sizeof(meta_base));
-    snprintf(names[nca_count], sizeof(names[nca_count]), "%.32s.cnmt.xml", meta_base);
+    snprintf(names[nca_count + extra_files], sizeof(names[0]), "%.32s.cnmt.xml", meta_base);
+    extra_sizes[extra_files++] = (u64)xml_size;
     if (mr_buf && mr_size > 0) {
-        snprintf(names[nca_count + 1], sizeof(names[nca_count + 1]), "meta_record.bin");
-        extra_files = 2;
+        snprintf(names[nca_count + extra_files], sizeof(names[0]), "meta_record.bin");
+        extra_sizes[extra_files++] = mr_size;
+    }
+    if (tik_buf && tik_size > 0) {
+        snprintf(names[nca_count + extra_files], sizeof(names[0]), "%.32s.tik", rid_hex);
+        extra_sizes[extra_files++] = (u64)tik_size;
+    }
+    if (cert_buf && cert_size > 0) {
+        snprintf(names[nca_count + extra_files], sizeof(names[0]), "%.32s.cert", rid_hex);
+        extra_sizes[extra_files++] = (u64)cert_size;
     }
 
     const s32 total_files = nca_count + extra_files;
-    const size_t xml_size = build_cnmt_xml(NULL, 0, application_id, key, infos, sizes, NULL, nca_count);
-    if (xml_size == 0 || xml_size > 256 * 1024) { free(mr_buf); return RC_IO; }
 
     // Build PFS0 header, entry table, and 0x20-aligned string table.
     size_t raw_strtab = 0;
     for (s32 i = 0; i < total_files; i++) raw_strtab += strlen(names[i]) + 1;
     const size_t strtab_size = (raw_strtab + 0x1Fu) & ~(size_t)0x1Fu;
     const size_t pfs0_header_size = sizeof(Pfs0Header) + (size_t)total_files * sizeof(Pfs0Entry) + strtab_size;
-    const u64 total_nsp_size = (u64)pfs0_header_size + total_nca_bytes + (u64)xml_size + mr_size;
+    u64 total_extra = 0;
+    for (s32 i = 0; i < extra_files; i++) total_extra += extra_sizes[i];
+    const u64 total_nsp_size = (u64)pfs0_header_size + total_nca_bytes + total_extra;
 
     u64 sd_free = 0;
     if (R_SUCCEEDED(content_sd_free_space(&sd_free)) && sd_free < total_nsp_size + (16ULL << 20)) {
-        free(mr_buf);
+        free(mr_buf); free(tik_buf); free(cert_buf);
         return CONTENT_RC_NO_SPACE;
     }
 
@@ -1971,7 +1921,7 @@ static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMet
     u8 *buf = malloc(NCA_READ_BUFFER_SIZE);
     u8 (*hashes)[SHA256_HASH_SIZE] = calloc((size_t)nca_count, SHA256_HASH_SIZE);
     if (!pfs0_hdr || !xml_buf || !buf || !hashes) {
-        free(mr_buf); free(pfs0_hdr); free(xml_buf); free(buf); free(hashes);
+        free(mr_buf); free(tik_buf); free(cert_buf); free(pfs0_hdr); free(xml_buf); free(buf); free(hashes);
         return RC_NO_MEM;
     }
 
@@ -1988,8 +1938,7 @@ static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMet
     u64 data_off = 0;
     u32 name_off = 0;
     for (s32 i = 0; i < total_files; i++) {
-        u64 fsz = (i < nca_count) ? (u64)sizes[i]
-                : (i == nca_count) ? (u64)xml_size : mr_size;
+        u64 fsz = (i < nca_count) ? (u64)sizes[i] : extra_sizes[i - nca_count];
         entries[i].data_offset = data_off;
         entries[i].file_size = fsz;
         entries[i].name_offset = name_off;
@@ -2003,7 +1952,7 @@ static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMet
     ensure_dirs(dest_dir);
     FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
     if (!sd) {
-        free(mr_buf); free(pfs0_hdr); free(xml_buf); free(buf); free(hashes);
+        free(mr_buf); free(tik_buf); free(cert_buf); free(pfs0_hdr); free(xml_buf); free(buf); free(hashes);
         return RC_NOT_FOUND;
     }
 
@@ -2063,6 +2012,14 @@ static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMet
     }
     if (R_SUCCEEDED(rc) && mr_buf && mr_size > 0) {
         rc = sd_write_retry(&f, write_off, mr_buf, (size_t)mr_size);
+        write_off += (s64)mr_size;
+    }
+    if (R_SUCCEEDED(rc) && tik_buf && tik_size > 0) {
+        rc = sd_write_retry(&f, write_off, tik_buf, tik_size);
+        write_off += (s64)tik_size;
+    }
+    if (R_SUCCEEDED(rc) && cert_buf && cert_size > 0) {
+        rc = sd_write_retry(&f, write_off, cert_buf, cert_size);
     }
 
     if (file_open) {
@@ -2076,6 +2033,8 @@ static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMet
     if (R_FAILED(rc)) fsFsDeleteFile(sd, fs_part);
 
     free(mr_buf);
+    free(tik_buf);
+    free(cert_buf);
     free(pfs0_hdr);
     free(xml_buf);
     free(buf);
@@ -2083,11 +2042,18 @@ static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMet
     return rc;
 }
 
+Result content_save_dlc(u64 application_id, const UpdateEntry *dlc, const char *game_name,
+                        int *out_tik_state, Result *out_tik_rc) {
+    return save_title_nsp(application_id, get_storage(dlc->storage), &dlc->key,
+                          DLC_FILES_PATH, game_name, SAVE_DLC_STEP_LABEL,
+                          false, true, NULL, 0, NULL, out_tik_state, out_tik_rc);
+}
+
 Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, const char *game_name,
                                char *out_path, size_t out_path_size) {
     return save_title_nsp(application_id, get_storage(entry->storage), &entry->key,
                           UPDATE_FILES_PATH, game_name, SAVE_UPDATE_STEP_LABEL,
-                          false, out_path, out_path_size, NULL);
+                          false, false, out_path, out_path_size, NULL, NULL, NULL);
 }
 
 Result content_base_size(u64 application_id, u64 *out_bytes, bool *out_compacted) {
@@ -2142,5 +2108,5 @@ Result content_save_base_nsp(u64 application_id, const char *game_name,
     if (R_FAILED(rc)) return rc;
     return save_title_nsp(application_id, get_storage(sid), &key,
                           GAME_FILES_PATH, game_name, SAVE_GAME_STEP_LABEL,
-                          true, out_path, out_path_size, out_compacted);
+                          true, false, out_path, out_path_size, out_compacted, NULL, NULL);
 }

@@ -846,26 +846,25 @@ static void do_save_dlc(AppEntry *app) {
     }
 
     ui_screen(app->name);
-    heading("Save DLC to SD card?");
-    ui_printf("%d DLC " COLOR_MUTED "(%s)" COLOR_RESET " %s copied to " DLC_FILES_PATH "/,\n",
+    heading("Save DLC as .nsp?");
+    ui_printf("%d DLC " COLOR_MUTED "(%s)" COLOR_RESET " %s saved as .nsp in " DLC_FILES_PATH "/.\n",
         dlc.count, size_text, dlc.count == 1 ? "is" : "are");
-    ui_text("one folder each. The DLC stays installed.");
+    ui_text("The DLC stays installed on the console.");
     ui_printf("\n");
     ui_printf("Tickets: " COLOR_GREEN "%d common" COLOR_RESET ", " COLOR_YELLOW "%d account" COLOR_RESET ", %d none\n",
         cnt_common, cnt_account, cnt_none);
     if (cnt_common > 0)
-        ui_note("Common tickets (.tik + .cert) will be exported if ES allows -> works on any console.");
+        ui_note("Common tickets (.tik + .cert) will be embedded if ES allows -> works on any console.");
     if (cnt_none > 0)
         ui_note("No-ticket DLC works on any console as-is.");
     if (cnt_account > 0)
         ui_note("Account tickets only work on this console (other consoles need LayeredFS).");
-    if (!ui_confirm("Save", "Cancel")) return;
+    if (!ui_confirm("Save .nsp", "Cancel")) return;
 
     ui_screen(app->name);
-    heading("Saving the DLC");
+    heading("Saving the DLC (.nsp)");
     ui_footer(COLOR_MUTED "Please don't close VersionForge or turn off the console.", NULL);
     ui_step_start(SAVE_DLC_STEP_LABEL);
-    u64 done = 0;
     int saved = 0, already = 0;
     int tik_cert_ok = 0, tik_only_ok = 0, tik_fail = 0;
     Result last_tik_rc = 0;
@@ -873,7 +872,8 @@ static void do_save_dlc(AppEntry *app) {
     for (int i = 0; i < dlc.count && R_SUCCEEDED(rc); i++) {
         int ts = 0;
         Result trc = 0;
-        Result one = content_save_dlc(&dlc.entries[i], has_name(app) ? app->name : NULL, &done, total, &ts, &trc);
+        Result one = content_save_dlc(app->application_id, &dlc.entries[i],
+            has_name(app) ? app->name : NULL, &ts, &trc);
         if (ts == 1) tik_cert_ok++;
         else if (ts == 2) tik_only_ok++;
         else if (ts < 0) { tik_fail++; last_tik_rc = trc; }
@@ -1205,7 +1205,7 @@ static const char *const action_names[ACT_COUNT] = {
     "Install update from SD card",
     "Save update to SD card (.nsp)",
     "Install DLC from SD card",
-    "Save DLC to SD card",
+    "Save DLC to SD card (.nsp)",
     "Install this game from SD card",
     "Save base game to SD card (.nsp)",
     "Let this version start",

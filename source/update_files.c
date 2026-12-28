@@ -433,9 +433,15 @@ bool update_source_delete(const UpdateSource *src) {
     for (int i = 0; i < src->count; i++) {
         if (is_package(src->files[i].name)) continue;
         snprintf(path, sizeof(path), "%s/%s", src->path, src->files[i].name);
-        if (remove(path) != 0) ok = false;
+        if (remove(path) != 0 && !sd_delete_tree(path)) ok = false;
     }
-    remove_empty_dirs(src->path);
+    if (!is_top_folder(src->path) && !strncmp(src->path, APP_DATA_PATH "/", strlen(APP_DATA_PATH "/"))) {
+        // Also remove any leftover .part or split-file subfolders inside this game's folder.
+        if (rmdir(src->path) != 0) ok = sd_delete_tree(src->path);
+        remove_parent_dirs(src->path);
+    } else {
+        remove_empty_dirs(src->path);
+    }
     return ok;
 }
 
