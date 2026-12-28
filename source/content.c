@@ -567,6 +567,12 @@ Result content_delete_update(u64 application_id, const UpdateEntry *entry) {
     return remove_meta(s, application_id, &entry->key, NULL, 0);
 }
 
+Result content_delete_dlc(u64 application_id, const UpdateEntry *dlc) {
+    Storage *s = get_storage(dlc->storage);
+    if (!s) return RC_NOT_FOUND;
+    return remove_meta(s, application_id, &dlc->key, NULL, 0);
+}
+
 static s64 file_size(const char *path) {
     struct stat st;
     return stat(path, &st) == 0 ? (s64)st.st_size : -1;
@@ -1059,6 +1065,93 @@ static bool es_listed(Service *es, u32 count_cmd, u32 list_cmd, const u8 *rights
     return found;
 }
 
+static bool rights_id_nonzero(const u8 rid[RIGHTS_ID_SIZE]) {
+    for (int i = 0; i < RIGHTS_ID_SIZE; i++)
+        if (rid[i] != 0) return true;
+    return false;
+}
+
+static bool es_has_common_rights_id(const u8 rid[RIGHTS_ID_SIZE]) {
+    Service es;
+    if (R_FAILED(smGetService(&es, "es"))) return false;
+    bool found = es_listed(&es, ES_CMD_COUNT_COMMON, ES_CMD_LIST_COMMON, rid);
+    serviceClose(&es);
+    return found;
+}
+
+// Reads an installed DLC's real NCA rights ID through NCM, then checks whether it is in ES's
+// common ticket list. On Switch 2, account / Virtual Game Card (VGC) DLC often have a non-zero
+// NCA rights ID even when they don't appear in legacy ES_CMD_LIST_PERSONALIZED.
+u8 content_dlc_ticket_kind(const UpdateEntry *dlc, u8 out_rights_id[16]) {
+    if (out_rights_id) memset(out_rights_id, 0, RIGHTS_ID_SIZE);
+    if (!dlc) return TICKET_UNKNOWN;
+
+    Storage *s = get_storage(dlc->storage);
+    if (s) {
+        NcmContentInfo infos[MAX_CONTENT_INFOS];
+        s32 count = 0;
+        if (R_SUCCEEDED(ncmContentMetaDatabaseListContentInfo(&s->db, &count, infos, MAX_CONTENT_INFOS, &dlc->key, 0))) {
+            bool saw_zero = false;
+            bool checked_any = false;
+            for (s32 i = 0; i < count; i++) {
+                if (infos[i].content_type == NcmContentType_Meta ||
+                    infos[i].content_type == NcmContentType_DeltaFragment)
+                    continue;
+
+                const FsContentAttributes tries[3] = {
+                    (FsContentAttributes)(infos[i].attr & 0x0f),
+                    FsContentAttributes_All,
+                    FsContentAttributes_None,
+                };
+                NcmRightsId nrid;
+                memset(&nrid, 0, sizeof(nrid));
+                Result rc = RC_NOT_FOUND;
+                for (int t = 0; t < 3; t++) {
+                    rc = ncmContentStorageGetRightsIdFromContentId(&s->cs, &nrid, &infos[i].content_id, tries[t]);
+                    if (R_SUCCEEDED(rc)) break;
+                }
+                if (R_FAILED(rc)) continue;
+
+                checked_any = true;
+                if (rights_id_nonzero(nrid.rights_id.c)) {
+                    if (out_rights_id) memcpy(out_rights_id, nrid.rights_id.c, RIGHTS_ID_SIZE);
+                    return es_has_common_rights_id(nrid.rights_id.c) ? TICKET_COMMON : TICKET_PERSONALIZED;
+                }
+                saw_zero = true;
+            }
+            if (checked_any && saw_zero) return TICKET_NONE;
+        }
+    }
+
+    // Fallback: check legacy ES lists by DLC title ID.
+    Service es;
+    if (R_FAILED(smGetService(&es, "es"))) return TICKET_UNKNOWN;
+
+    static const u32 cmds[2][2] = {
+        { ES_CMD_COUNT_COMMON, ES_CMD_LIST_COMMON },
+        { ES_CMD_COUNT_PERSONALIZED, ES_CMD_LIST_PERSONALIZED },
+    };
+    u8 found = TICKET_UNKNOWN;
+    for (int k = 0; k < 2 && found == TICKET_UNKNOWN; k++) {
+        u8 *ids;
+        u32 count;
+        if (R_FAILED(es_list(&es, cmds[k][0], cmds[k][1], &ids, &count))) continue;
+        for (u32 i = 0; i < count; i++) {
+            const u8 *rid = ids + i * RIGHTS_ID_SIZE;
+            u64 id = 0;
+            for (int b = 0; b < 8; b++) id = (id << 8) | rid[b];
+            if (id == dlc->key.id) {
+                found = k == 0 ? TICKET_COMMON : TICKET_PERSONALIZED;
+                if (out_rights_id) memcpy(out_rights_id, rid, RIGHTS_ID_SIZE);
+                break;
+            }
+        }
+        free(ids);
+    }
+    serviceClose(&es);
+    return found;
+}
+
 Result content_ticket_status(u64 application_id, TicketStatus *out) {
     memset(out, 0, sizeof(*out));
     Service es;
@@ -1092,37 +1185,22 @@ Result content_ticket_status(u64 application_id, TicketStatus *out) {
         free(ids);
     }
     serviceClose(&es);
-    return listed ? 0 : rc;
-}
 
-u8 content_dlc_ticket_kind(u64 dlc_id, u8 out_rights_id[16]) {
-    if (out_rights_id) memset(out_rights_id, 0, RIGHTS_ID_SIZE);
-    Service es;
-    if (R_FAILED(smGetService(&es, "es"))) return TICKET_NONE;
-
-    static const u32 cmds[2][2] = {
-        { ES_CMD_COUNT_COMMON, ES_CMD_LIST_COMMON },
-        { ES_CMD_COUNT_PERSONALIZED, ES_CMD_LIST_PERSONALIZED },
-    };
-    u8 found = TICKET_NONE;
-    for (int k = 0; k < 2 && found == TICKET_NONE; k++) {
-        u8 *ids;
-        u32 count;
-        if (R_FAILED(es_list(&es, cmds[k][0], cmds[k][1], &ids, &count))) continue;
-        for (u32 i = 0; i < count; i++) {
-            const u8 *rid = ids + i * RIGHTS_ID_SIZE;
-            u64 id = 0;
-            for (int b = 0; b < 8; b++) id = (id << 8) | rid[b];
-            if (id == dlc_id) {
-                found = k == 0 ? TICKET_COMMON : TICKET_PERSONALIZED;
-                if (out_rights_id) memcpy(out_rights_id, rid, RIGHTS_ID_SIZE);
-                break;
-            }
+    // Also inspect installed DLC NCAs directly so Switch 2 VGC/account-locked DLC that don't
+    // appear in legacy ES_CMD_LIST_PERSONALIZED are still counted accurately.
+    static UpdateList installed_dlc;
+    if (R_SUCCEEDED(content_list_dlc(application_id, &installed_dlc)) && installed_dlc.count > 0) {
+        int real_common = 0, real_pers = 0;
+        for (s32 i = 0; i < installed_dlc.count; i++) {
+            u8 tk = content_dlc_ticket_kind(&installed_dlc.entries[i], NULL);
+            if (tk == TICKET_COMMON) real_common++;
+            else if (tk == TICKET_PERSONALIZED) real_pers++;
         }
-        free(ids);
+        if (real_common > out->dlc_common) out->dlc_common = real_common;
+        if (real_pers > out->dlc_personalized) out->dlc_personalized = real_pers;
+        out->dlc = out->dlc_common + out->dlc_personalized;
     }
-    serviceClose(&es);
-    return found;
+    return listed ? 0 : rc;
 }
 
 // Reads a common ticket (.tik and optionally .cert) from ES into newly allocated buffers.
@@ -1828,7 +1906,8 @@ static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMet
     char rid_hex[33] = "";
     if (embed_common_tik) {
         u8 rights_id[RIGHTS_ID_SIZE] = {0};
-        if (content_dlc_ticket_kind(key->id, rights_id) == TICKET_COMMON) {
+        UpdateEntry tmp_dlc = { .key = *key, .storage = s->id };
+        if (content_dlc_ticket_kind(&tmp_dlc, rights_id) == TICKET_COMMON) {
             for (int b = 0; b < RIGHTS_ID_SIZE; b++)
                 snprintf(rid_hex + b * 2, 3, "%02x", rights_id[b]);
             Result trc = 0;

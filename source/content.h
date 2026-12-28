@@ -67,20 +67,22 @@ typedef struct {
 // Tickets on the console (the licenses that unlock a game's encrypted files).
 #define TICKET_NONE         0
 #define TICKET_COMMON       1   // works for anyone
-#define TICKET_PERSONALIZED 2   // tied to an account on this console (bought on the eShop)
+#define TICKET_PERSONALIZED 2   // tied to an account / VGC on this console (bought on the eShop)
+#define TICKET_UNKNOWN      3   // couldn't verify rights ID
 typedef struct {
     u8 game;              // TICKET_*
     u8 update;            // TICKET_*
-    int dlc;              // how many of the game's DLC have a ticket
+    int dlc;              // how many of the game's DLC have a ticket/VGC lock
     int dlc_common;       // common DLC tickets (portable with .tik/.cert)
-    int dlc_personalized; // account/console-locked DLC tickets
+    int dlc_personalized; // account/VGC-locked DLC tickets
 } TicketStatus;
 
 // Reads which tickets the console has for this game, its update and its DLC.
 Result content_ticket_status(u64 application_id, TicketStatus *out);
-// Returns TICKET_COMMON, TICKET_PERSONALIZED, or TICKET_NONE for a single DLC title ID.
-// When non-NULL and a ticket is found, writes its 16-byte rights ID to out_rights_id.
-u8 content_dlc_ticket_kind(u64 dlc_id, u8 out_rights_id[16]);
+// Inspects an installed DLC's actual NCA rights ID via NCM + ES common list.
+// Returns TICKET_COMMON, TICKET_PERSONALIZED (includes Switch 2 VGC/account locks),
+// TICKET_NONE (verified standard crypto, zero rights ID), or TICKET_UNKNOWN.
+u8 content_dlc_ticket_kind(const UpdateEntry *dlc, u8 out_rights_id[16]);
 
 // "3.0.3", or "update 7" when the update's own version string is unknown.
 void format_version(const UpdateEntry *e, char *out, size_t out_size);
@@ -131,6 +133,7 @@ Result content_base_size(u64 application_id, u64 *out_bytes, bool *out_compacted
 
 // The game's DLC installed on the console (system memory and SD card).
 Result content_list_dlc(u64 application_id, UpdateList *out);
+Result content_delete_dlc(u64 application_id, const UpdateEntry *dlc);
 // Saves one installed DLC as a single .nsp (PFS0) file in DLC_FILES_PATH/ without removing it.
 // For common-ticket DLC, also attempts to embed <rights_id>.tik + .cert from ES inside the .nsp
 // so it can be installed on another console.

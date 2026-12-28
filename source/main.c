@@ -824,15 +824,16 @@ static void do_save_dlc(AppEntry *app) {
     }
 
     u64 total = 0, free_space = 0;
-    int cnt_common = 0, cnt_account = 0, cnt_none = 0;
+    int cnt_common = 0, cnt_account = 0, cnt_none = 0, cnt_unknown = 0;
     for (int i = 0; i < dlc.count; i++) {
         u64 size = 0;
         content_update_size(&dlc.entries[i], &size);
         total += size;
-        u8 tk = content_dlc_ticket_kind(dlc.entries[i].key.id, NULL);
+        u8 tk = content_dlc_ticket_kind(&dlc.entries[i], NULL);
         if (tk == TICKET_COMMON) cnt_common++;
         else if (tk == TICKET_PERSONALIZED) cnt_account++;
-        else cnt_none++;
+        else if (tk == TICKET_NONE) cnt_none++;
+        else cnt_unknown++;
     }
     char size_text[32], free_text[32];
     ui_format_size(total, size_text, sizeof(size_text));
@@ -851,14 +852,18 @@ static void do_save_dlc(AppEntry *app) {
         dlc.count, size_text, dlc.count == 1 ? "is" : "are");
     ui_text("The DLC stays installed on the console.");
     ui_printf("\n");
-    ui_printf("Tickets: " COLOR_GREEN "%d common" COLOR_RESET ", " COLOR_YELLOW "%d account" COLOR_RESET ", %d none\n",
+    ui_printf("Licenses: " COLOR_GREEN "%d common" COLOR_RESET ", " COLOR_YELLOW "%d account/VGC" COLOR_RESET ", %d none",
         cnt_common, cnt_account, cnt_none);
+    if (cnt_unknown > 0) ui_printf(", %d unknown", cnt_unknown);
+    ui_printf("\n");
     if (cnt_common > 0)
         ui_note("Common tickets (.tik + .cert) will be embedded if ES allows -> works on any console.");
     if (cnt_none > 0)
-        ui_note("No-ticket DLC works on any console as-is.");
+        ui_note("Verified no-ticket DLC (zero rights ID) works on any console as-is.");
     if (cnt_account > 0)
-        ui_note("Account tickets only work on this console (other consoles need LayeredFS).");
+        ui_note("Account / VGC locked DLC only works on this console (other consoles need LayeredFS).");
+    if (cnt_unknown > 0)
+        ui_warn("Rights ID couldn't be verified for some DLC; it may need a license on another console.");
     if (!ui_confirm("Save .nsp", "Cancel")) return;
 
     ui_screen(app->name);
@@ -905,6 +910,90 @@ static void do_save_dlc(AppEntry *app) {
             ui_printf(COLOR_YELLOW "Couldn't export common ticket for %d DLC (%04u-%04u)." COLOR_RESET "\n",
                 tik_fail, 2000 + R_MODULE(last_tik_rc), R_DESCRIPTION(last_tik_rc));
         ui_text("To reinstall it later, choose \"Install DLC from SD card\".");
+    }
+    ui_wait_ok();
+}
+
+static void do_remove_dlc(AppEntry *app) {
+    static UpdateList dlc;
+    content_list_dlc(app->application_id, &dlc);
+    if (dlc.count == 0) {
+        explain(app->name, "Remove installed DLC",
+            "No DLC for this game is installed on the console, so there's nothing to remove.");
+        return;
+    }
+    if (refuse_host_game(app)) return;
+
+    int start = 0, end = dlc.count;
+    if (dlc.count > 1) {
+        const char *items[MAX_UPDATES + 1];
+        static char labels[MAX_UPDATES + 1][96];
+        snprintf(labels[0], sizeof(labels[0]), "All installed DLC (%d)", dlc.count);
+        items[0] = labels[0];
+        for (int i = 0; i < dlc.count; i++) {
+            u64 sz = 0;
+            char sz_s[32];
+            content_update_size(&dlc.entries[i], &sz);
+            ui_format_size(sz, sz_s, sizeof(sz_s));
+            snprintf(labels[i + 1], sizeof(labels[i + 1]), "DLC %016lX v%u  " COLOR_MUTED "(%s, %s)",
+                dlc.entries[i].key.id, dlc.entries[i].key.version, sz_s, storage_name(dlc.entries[i].storage));
+            items[i + 1] = labels[i + 1];
+        }
+        Menu m = {
+            .title = app->name, .items = items, .count = dlc.count + 1,
+            .info = text_info, .ctx = (void *)"Which DLC should be removed?",
+            .hints = BTN_A " Select      " BTN_B " Cancel",
+        };
+        if (menu_run(&m) != HidNpadButton_A) return;
+        if (m.sel > 0) {
+            start = m.sel - 1;
+            end = m.sel;
+        }
+    }
+
+    u64 total = 0;
+    for (int i = start; i < end; i++) {
+        u64 sz = 0;
+        content_update_size(&dlc.entries[i], &sz);
+        total += sz;
+    }
+    char sz_s[32];
+    ui_format_size(total, sz_s, sizeof(sz_s));
+
+    ui_screen(app->name);
+    heading("Remove installed DLC?");
+    if (end - start == 1)
+        ui_printf("DLC %016lX v%u " COLOR_MUTED "(%s)" COLOR_RESET " will be removed from %s.\n",
+            dlc.entries[start].key.id, dlc.entries[start].key.version, sz_s,
+            storage_name(dlc.entries[start].storage));
+    else
+        ui_printf("%d DLC " COLOR_MUTED "(%s)" COLOR_RESET " will be removed from the console.\n",
+            end - start, sz_s);
+    ui_printf("\n");
+    ui_text("The base game, installed update and your save data are not touched.");
+    ui_note("Files already saved on your SD card in " DLC_FILES_PATH "/ stay untouched.");
+    if (!ui_confirm("Remove DLC", "Cancel")) return;
+
+    ui_screen(app->name);
+    heading("Removing DLC");
+    ui_footer(COLOR_MUTED "Please don't close VersionForge or turn off the console.", NULL);
+    ui_step_start("Removing DLC from the console");
+    Result rc = 0;
+    int removed = 0;
+    for (int i = start; i < end && R_SUCCEEDED(rc); i++) {
+        rc = content_delete_dlc(app->application_id, &dlc.entries[i]);
+        if (R_SUCCEEDED(rc)) removed++;
+    }
+    ui_step_done("Removing DLC from the console", R_SUCCEEDED(rc));
+    app_entry_refresh(app);
+
+    ui_printf("\n");
+    if (R_FAILED(rc)) {
+        ui_error("Not all of the DLC could be removed.");
+        ui_error_code(rc);
+    } else {
+        ui_printf(COLOR_GREEN "Done! Removed %d DLC." COLOR_RESET "\n", removed);
+        ui_text("The game and its update are still installed.");
     }
     ui_wait_ok();
 }
@@ -1196,7 +1285,7 @@ static void game_info(void *ctx) {
 
 enum {
     ACT_DOWNGRADE, ACT_RESTORE, ACT_INSTALL, ACT_SAVE_UPDATE, ACT_INSTALL_DLC, ACT_SAVE_DLC,
-    ACT_INSTALL_GAME, ACT_SAVE_GAME, ACT_FIX, ACT_HIDE_NOTICE, ACT_DETAILS, ACT_COUNT
+    ACT_REMOVE_DLC, ACT_INSTALL_GAME, ACT_SAVE_GAME, ACT_FIX, ACT_HIDE_NOTICE, ACT_DETAILS, ACT_COUNT
 };
 
 static const char *const action_names[ACT_COUNT] = {
@@ -1206,6 +1295,7 @@ static const char *const action_names[ACT_COUNT] = {
     "Save update to SD card (.nsp)",
     "Install DLC from SD card",
     "Save DLC to SD card (.nsp)",
+    "Remove installed DLC",
     "Install this game from SD card",
     "Save base game to SD card (.nsp)",
     "Let this version start",
@@ -1227,6 +1317,7 @@ static void show_game(AppEntry *app) {
             [ACT_SAVE_UPDATE]  = app->has_update,
             [ACT_INSTALL_DLC]  = app->dlc_file_count > 0 && app->content_found,
             [ACT_SAVE_DLC]     = app->dlc_installed > 0,
+            [ACT_REMOVE_DLC]   = app->dlc_installed > 0,
             [ACT_INSTALL_GAME] = app->game_file_count > 0 && !app->base_installed,
             [ACT_SAVE_GAME]    = app->base_installed,
             [ACT_FIX]          = app_needs_launch_fix(app),
@@ -1258,6 +1349,7 @@ static void show_game(AppEntry *app) {
             case ACT_SAVE_UPDATE: do_save_update_nsp(app); break;
             case ACT_INSTALL_DLC: do_install(app, UPDATE_KIND_DLC); break;
             case ACT_SAVE_DLC: do_save_dlc(app); break;
+            case ACT_REMOVE_DLC: do_remove_dlc(app); break;
             case ACT_INSTALL_GAME: do_install(app, UPDATE_KIND_GAME); break;
             case ACT_SAVE_GAME: do_save_base_nsp(app); break;
             case ACT_FIX: do_launch_fix(app); break;
