@@ -69,13 +69,18 @@ typedef struct {
 #define TICKET_COMMON       1   // works for anyone
 #define TICKET_PERSONALIZED 2   // tied to an account on this console (bought on the eShop)
 typedef struct {
-    u8 game;     // TICKET_*
-    u8 update;   // TICKET_*
-    int dlc;     // how many of the game's DLC have a ticket
+    u8 game;              // TICKET_*
+    u8 update;            // TICKET_*
+    int dlc;              // how many of the game's DLC have a ticket
+    int dlc_common;       // common DLC tickets (portable with .tik/.cert)
+    int dlc_personalized; // account/console-locked DLC tickets
 } TicketStatus;
 
 // Reads which tickets the console has for this game, its update and its DLC.
 Result content_ticket_status(u64 application_id, TicketStatus *out);
+// Returns TICKET_COMMON, TICKET_PERSONALIZED, or TICKET_NONE for a single DLC title ID.
+// When non-NULL and a ticket is found, writes its 16-byte rights ID to out_rights_id.
+u8 content_dlc_ticket_kind(u64 dlc_id, u8 out_rights_id[16]);
 
 // "3.0.3", or "update 7" when the update's own version string is unknown.
 void format_version(const UpdateEntry *e, char *out, size_t out_size);
@@ -128,9 +133,11 @@ Result content_base_size(u64 application_id, u64 *out_bytes, bool *out_compacted
 Result content_list_dlc(u64 application_id, UpdateList *out);
 // Copies one installed DLC to DLC_FILES_PATH/<game name> [<DLC ID>] v<version>/ (without the
 // name when game_name is NULL) as its .nca files and .cnmt.nca, the unzipped layout
-// content_install_update reads. No ticket is copied: the console keeps its own, so the copy
-// reinstalls on this console. done/total: progress bytes.
-Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done, u64 total);
+// content_install_update reads. For common-ticket DLC, also attempts to export .tik + .cert
+// from ES into the same folder so it can be installed on another console.
+// out_tik_state (optional): 0 = not common, 1 = .tik+.cert exported, 2 = .tik only, -1 = ES error.
+Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done, u64 total,
+                        int *out_tik_state, Result *out_tik_rc);
 // A saved update's folder, its size, and deleting it (with the game's folder once no saved
 // update is left in it).
 void content_backup_path(u64 application_id, u32 version, char *out, size_t out_size);

@@ -824,10 +824,15 @@ static void do_save_dlc(AppEntry *app) {
     }
 
     u64 total = 0, free_space = 0;
+    int cnt_common = 0, cnt_account = 0, cnt_none = 0;
     for (int i = 0; i < dlc.count; i++) {
         u64 size = 0;
         content_update_size(&dlc.entries[i], &size);
         total += size;
+        u8 tk = content_dlc_ticket_kind(dlc.entries[i].key.id, NULL);
+        if (tk == TICKET_COMMON) cnt_common++;
+        else if (tk == TICKET_PERSONALIZED) cnt_account++;
+        else cnt_none++;
     }
     char size_text[32], free_text[32];
     ui_format_size(total, size_text, sizeof(size_text));
@@ -846,9 +851,14 @@ static void do_save_dlc(AppEntry *app) {
         dlc.count, size_text, dlc.count == 1 ? "is" : "are");
     ui_text("one folder each. The DLC stays installed.");
     ui_printf("\n");
-    ui_text("To put it back later, choose \"Install DLC from SD card\".");
-    ui_note("The console keeps the DLC's license, so the copy reinstalls on this console.");
-    ui_note("No ticket is copied, so it won't work on another console.");
+    ui_printf("Tickets: " COLOR_GREEN "%d common" COLOR_RESET ", " COLOR_YELLOW "%d account" COLOR_RESET ", %d none\n",
+        cnt_common, cnt_account, cnt_none);
+    if (cnt_common > 0)
+        ui_note("Common tickets (.tik + .cert) will be exported if ES allows -> works on any console.");
+    if (cnt_none > 0)
+        ui_note("No-ticket DLC works on any console as-is.");
+    if (cnt_account > 0)
+        ui_note("Account tickets only work on this console (other consoles need LayeredFS).");
     if (!ui_confirm("Save", "Cancel")) return;
 
     ui_screen(app->name);
@@ -857,9 +867,16 @@ static void do_save_dlc(AppEntry *app) {
     ui_step_start(SAVE_DLC_STEP_LABEL);
     u64 done = 0;
     int saved = 0, already = 0;
+    int tik_cert_ok = 0, tik_only_ok = 0, tik_fail = 0;
+    Result last_tik_rc = 0;
     Result rc = 0;
     for (int i = 0; i < dlc.count && R_SUCCEEDED(rc); i++) {
-        Result one = content_save_dlc(&dlc.entries[i], has_name(app) ? app->name : NULL, &done, total);
+        int ts = 0;
+        Result trc = 0;
+        Result one = content_save_dlc(&dlc.entries[i], has_name(app) ? app->name : NULL, &done, total, &ts, &trc);
+        if (ts == 1) tik_cert_ok++;
+        else if (ts == 2) tik_only_ok++;
+        else if (ts < 0) { tik_fail++; last_tik_rc = trc; }
         if (one == CONTENT_RC_ALREADY_SAVED) already++;
         else if (R_SUCCEEDED(one)) saved++;
         else rc = one;
@@ -880,6 +897,13 @@ static void do_save_dlc(AppEntry *app) {
         ui_printf(COLOR_GREEN "Done! %d DLC saved to " DLC_FILES_PATH "/." COLOR_RESET "\n", saved);
         if (already > 0) ui_printf("%d DLC %s already there, so %s skipped.\n", already,
             already == 1 ? "was" : "were", already == 1 ? "it was" : "they were");
+        if (tik_cert_ok > 0)
+            ui_printf(COLOR_GREEN "Exported common .tik + .cert for %d DLC (portable)." COLOR_RESET "\n", tik_cert_ok);
+        if (tik_only_ok > 0)
+            ui_printf(COLOR_YELLOW "Exported .tik only for %d DLC (no .cert)." COLOR_RESET "\n", tik_only_ok);
+        if (tik_fail > 0)
+            ui_printf(COLOR_YELLOW "Couldn't export common ticket for %d DLC (%04u-%04u)." COLOR_RESET "\n",
+                tik_fail, 2000 + R_MODULE(last_tik_rc), R_DESCRIPTION(last_tik_rc));
         ui_text("To reinstall it later, choose \"Install DLC from SD card\".");
     }
     ui_wait_ok();
@@ -1093,9 +1117,21 @@ static void do_details(AppEntry *app) {
     if (R_FAILED(tickets_rc))
         ui_printf("Tickets\t" COLOR_MUTED "couldn't be read (%04u-%04u)" COLOR_RESET "\n",
             2000 + R_MODULE(tickets_rc), R_DESCRIPTION(tickets_rc));
+    else if (tickets.dlc_common > 0 && tickets.dlc_personalized > 0)
+        ui_printf("Tickets\tgame %s, update %s, %d DLC (%d common, %d account)\n",
+            ticket_word(tickets.game, app->on_game_card), ticket_word(tickets.update, false),
+            tickets.dlc, tickets.dlc_common, tickets.dlc_personalized);
+    else if (tickets.dlc_common > 0)
+        ui_printf("Tickets\tgame %s, update %s, %d DLC (common)\n",
+            ticket_word(tickets.game, app->on_game_card), ticket_word(tickets.update, false),
+            tickets.dlc);
+    else if (tickets.dlc_personalized > 0)
+        ui_printf("Tickets\tgame %s, update %s, %d DLC (account)\n",
+            ticket_word(tickets.game, app->on_game_card), ticket_word(tickets.update, false),
+            tickets.dlc);
     else
-        ui_printf("Tickets\tgame %s, update %s, %d DLC\n",
-            ticket_word(tickets.game, app->on_game_card), ticket_word(tickets.update, false), tickets.dlc);
+        ui_printf("Tickets\tgame %s, update %s, 0 DLC\n",
+            ticket_word(tickets.game, app->on_game_card), ticket_word(tickets.update, false));
 
     // Only the title ID could be shown: say how to give the game a name.
     char id_text[17];

@@ -986,12 +986,16 @@ _Static_assert(sizeof(PackagedMetaHeader) == 0x20, "packaged content meta header
 #define PATCH_EXT_DATA_SIZE_OFFSET 0xC
 
 // ES (ticket service) commands; libnx doesn't wrap this service.
-#define ES_CMD_IMPORT_TICKET      1
-#define ES_CMD_COUNT_COMMON       9
-#define ES_CMD_COUNT_PERSONALIZED 10
-#define ES_CMD_LIST_COMMON        11
-#define ES_CMD_LIST_PERSONALIZED  12
-#define RIGHTS_ID_SIZE            16
+#define ES_CMD_IMPORT_TICKET                    1
+#define ES_CMD_COUNT_COMMON                     9
+#define ES_CMD_COUNT_PERSONALIZED               10
+#define ES_CMD_LIST_COMMON                      11
+#define ES_CMD_LIST_PERSONALIZED                12
+#define ES_CMD_GET_COMMON_TICKET_SIZE           14
+#define ES_CMD_GET_COMMON_TICKET_DATA           16
+#define ES_CMD_GET_COMMON_TICKET_AND_CERT_SIZE  22
+#define ES_CMD_GET_COMMON_TICKET_AND_CERT_DATA  23
+#define RIGHTS_ID_SIZE                          16
 
 static int hex_value(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -1075,12 +1079,135 @@ Result content_ticket_status(u64 application_id, TicketStatus *out) {
             for (int b = 0; b < 8; b++) id = (id << 8) | ids[i * RIGHTS_ID_SIZE + b];
             if (id == application_id) out->game = kind;
             else if (id == patch_id_for(application_id)) out->update = kind;
-            else if (dlc_belongs_to(id, application_id)) out->dlc++;
+            else if (dlc_belongs_to(id, application_id)) {
+                out->dlc++;
+                if (kind == TICKET_COMMON) out->dlc_common++;
+                else out->dlc_personalized++;
+            }
         }
         free(ids);
     }
     serviceClose(&es);
     return listed ? 0 : rc;
+}
+
+u8 content_dlc_ticket_kind(u64 dlc_id, u8 out_rights_id[16]) {
+    if (out_rights_id) memset(out_rights_id, 0, RIGHTS_ID_SIZE);
+    Service es;
+    if (R_FAILED(smGetService(&es, "es"))) return TICKET_NONE;
+
+    static const u32 cmds[2][2] = {
+        { ES_CMD_COUNT_COMMON, ES_CMD_LIST_COMMON },
+        { ES_CMD_COUNT_PERSONALIZED, ES_CMD_LIST_PERSONALIZED },
+    };
+    u8 found = TICKET_NONE;
+    for (int k = 0; k < 2 && found == TICKET_NONE; k++) {
+        u8 *ids;
+        u32 count;
+        if (R_FAILED(es_list(&es, cmds[k][0], cmds[k][1], &ids, &count))) continue;
+        for (u32 i = 0; i < count; i++) {
+            const u8 *rid = ids + i * RIGHTS_ID_SIZE;
+            u64 id = 0;
+            for (int b = 0; b < 8; b++) id = (id << 8) | rid[b];
+            if (id == dlc_id) {
+                found = k == 0 ? TICKET_COMMON : TICKET_PERSONALIZED;
+                if (out_rights_id) memcpy(out_rights_id, rid, RIGHTS_ID_SIZE);
+                break;
+            }
+        }
+        free(ids);
+    }
+    serviceClose(&es);
+    return found;
+}
+
+// Attempts to export a common ticket (.tik + .cert) from ES into dir.
+// Returns: 1 = .tik + .cert saved, 2 = .tik only saved, -1 = ES error (stored in *out_rc).
+static int es_export_common_ticket(const u8 rights_id[RIGHTS_ID_SIZE], const char *dir, Result *out_rc) {
+    if (out_rc) *out_rc = 0;
+    Service es;
+    Result rc = smGetService(&es, "es");
+    if (R_FAILED(rc)) {
+        if (out_rc) *out_rc = rc;
+        return -1;
+    }
+
+    char rid_hex[33];
+    for (int b = 0; b < RIGHTS_ID_SIZE; b++)
+        snprintf(rid_hex + b * 2, 3, "%02x", rights_id[b]);
+
+    char tik_path[640], cert_path[640];
+    snprintf(tik_path, sizeof(tik_path), "%s/%s.tik", dir, rid_hex);
+    snprintf(cert_path, sizeof(cert_path), "%s/%s.cert", dir, rid_hex);
+
+    struct stat st_t, st_c;
+    if (stat(tik_path, &st_t) == 0 && st_t.st_size > 0 &&
+        stat(cert_path, &st_c) == 0 && st_c.st_size > 0) {
+        serviceClose(&es);
+        return 1;
+    }
+
+    struct { u8 c[RIGHTS_ID_SIZE]; } rid;
+    memcpy(rid.c, rights_id, RIGHTS_ID_SIZE);
+
+    // Try ES cmd 22/23 (ticket + certificate together).
+    struct { u64 tik_size; u64 cert_size; } sizes = {0, 0}, got = {0, 0};
+    rc = serviceDispatchInOut(&es, ES_CMD_GET_COMMON_TICKET_AND_CERT_SIZE, rid, sizes);
+    if (R_SUCCEEDED(rc) && sizes.tik_size > 0 && sizes.tik_size <= 0x10000 &&
+        sizes.cert_size > 0 && sizes.cert_size <= 0x10000) {
+        u8 *tik = malloc((size_t)sizes.tik_size);
+        u8 *cert = malloc((size_t)sizes.cert_size);
+        if (tik && cert) {
+            rc = serviceDispatchInOut(&es, ES_CMD_GET_COMMON_TICKET_AND_CERT_DATA, rid, got,
+                .buffer_attrs = {
+                    SfBufferAttr_HipcMapAlias | SfBufferAttr_Out,
+                    SfBufferAttr_HipcMapAlias | SfBufferAttr_Out,
+                },
+                .buffers = {
+                    { tik, (size_t)sizes.tik_size },
+                    { cert, (size_t)sizes.cert_size },
+                });
+            if (R_SUCCEEDED(rc) && got.tik_size > 0 && got.tik_size <= sizes.tik_size &&
+                got.cert_size > 0 && got.cert_size <= sizes.cert_size) {
+                Result w1 = write_file(tik_path, tik, (size_t)got.tik_size);
+                Result w2 = write_file(cert_path, cert, (size_t)got.cert_size);
+                free(tik); free(cert);
+                serviceClose(&es);
+                if (R_SUCCEEDED(w1) && R_SUCCEEDED(w2)) return 1;
+                if (out_rc) *out_rc = R_FAILED(w1) ? w1 : w2;
+                return -1;
+            }
+        } else {
+            rc = RC_NO_MEM;
+        }
+        free(tik);
+        free(cert);
+    }
+
+    // Fallback: ES cmd 14/16 (common ticket data only).
+    u64 tik_sz = 0, got_sz = 0;
+    Result rc2 = serviceDispatchInOut(&es, ES_CMD_GET_COMMON_TICKET_SIZE, rid, tik_sz);
+    if (R_SUCCEEDED(rc2) && tik_sz > 0 && tik_sz <= 0x10000) {
+        u8 *tik = malloc((size_t)tik_sz);
+        if (tik) {
+            rc2 = serviceDispatchInOut(&es, ES_CMD_GET_COMMON_TICKET_DATA, rid, got_sz,
+                .buffer_attrs = { SfBufferAttr_HipcMapAlias | SfBufferAttr_Out },
+                .buffers = { { tik, (size_t)tik_sz } });
+            if (R_SUCCEEDED(rc2) && got_sz > 0 && got_sz <= tik_sz) {
+                Result w = write_file(tik_path, tik, (size_t)got_sz);
+                free(tik);
+                serviceClose(&es);
+                if (R_SUCCEEDED(w)) return 2;
+                if (out_rc) *out_rc = w;
+                return -1;
+            }
+            free(tik);
+        }
+    }
+
+    serviceClose(&es);
+    if (out_rc) *out_rc = R_FAILED(rc) ? rc : rc2;
+    return -1;
 }
 
 // Adds the update's ticket unless the console already has it (it usually does when the update
@@ -1532,7 +1659,10 @@ static void dlc_save_dir(const UpdateEntry *dlc, const char *game_name, char *ou
         snprintf(out, out_size, DLC_FILES_PATH "/%016lX v%u", dlc->key.id, dlc->key.version);
 }
 
-Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done, u64 total) {
+Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done, u64 total,
+                        int *out_tik_state, Result *out_tik_rc) {
+    if (out_tik_state) *out_tik_state = 0;
+    if (out_tik_rc) *out_tik_rc = 0;
     Storage *s = get_storage(dlc->storage);
     if (!s) return RC_NOT_FOUND;
 
@@ -1547,6 +1677,9 @@ Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done
     dlc_save_dir(dlc, NULL, dirs[1], sizeof(dirs[1]));
     const char *dir = dirs[0];
 
+    u8 rights_id[RIGHTS_ID_SIZE] = {0};
+    u8 tik_kind = content_dlc_ticket_kind(dlc->key.id, rights_id);
+
     // The .cnmt.nca goes last: VersionForge only offers a folder that has one, so a copy
     // that stops halfway is never offered for installing. Without one it couldn't be installed.
     bool has_meta = false;
@@ -1557,7 +1690,15 @@ Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done
         for (int d = 0; d < 2; d++) {
             snprintf(path, sizeof(path), "%s/%.32s.cnmt.nca", dirs[d], name);
             struct stat st;
-            if (stat(path, &st) == 0) return CONTENT_RC_ALREADY_SAVED;
+            if (stat(path, &st) == 0) {
+                if (tik_kind == TICKET_COMMON) {
+                    Result trc = 0;
+                    int ts = es_export_common_ticket(rights_id, dirs[d], &trc);
+                    if (out_tik_state) *out_tik_state = ts;
+                    if (out_tik_rc) *out_tik_rc = trc;
+                }
+                return CONTENT_RC_ALREADY_SAVED;
+            }
         }
     }
     if (!has_meta) return RC_NOT_FOUND;
@@ -1575,6 +1716,13 @@ Result content_save_dlc(const UpdateEntry *dlc, const char *game_name, u64 *done
         }
     }
     free(buf);
+
+    if (R_SUCCEEDED(rc) && tik_kind == TICKET_COMMON) {
+        Result trc = 0;
+        int ts = es_export_common_ticket(rights_id, dir, &trc);
+        if (out_tik_state) *out_tik_state = ts;
+        if (out_tik_rc) *out_tik_rc = trc;
+    }
     return rc;
 }
 
