@@ -1487,6 +1487,61 @@ static bool sd_delete(SdItem *it) {
     return true;
 }
 
+static void sd_clean_dlc_folder(void) {
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    if (!sd) return;
+
+    u64 free_before = 0;
+    content_sd_free_space(&free_before);
+
+    // List raw FS entries directly (shows hidden/split/garbled folders that POSIX/MTP miss).
+    int raw_count = 0;
+    char sample[3][96] = {{0}};
+    FsDir dir;
+    if (R_SUCCEEDED(fsFsOpenDirectory(sd, "/VersionForge/dlc",
+            FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &dir))) {
+        FsDirectoryEntry ent;
+        s64 got = 0;
+        while (R_SUCCEEDED(fsDirRead(&dir, &got, 1, &ent)) && got > 0) {
+            if (raw_count < 3) snprintf(sample[raw_count], sizeof(sample[0]), "%.90s", ent.name);
+            raw_count++;
+        }
+        fsDirClose(&dir);
+    }
+
+    ui_screen(SD_TITLE);
+    heading("Clean /VersionForge/dlc/ folder?");
+    ui_printf("Native FS found %d entr%s inside /VersionForge/dlc/.\n", raw_count, raw_count == 1 ? "y" : "ies");
+    for (int i = 0; i < raw_count && i < 3; i++)
+        ui_printf("  - %s\n", sample[i]);
+    if (raw_count > 3) ui_printf("  ... and %d more\n", raw_count - 3);
+    ui_printf("\n");
+    ui_warn("This recursively deletes EVERYTHING inside /VersionForge/dlc/ using native HOS FS.");
+    if (!ui_confirm("Clean dlc/", "Cancel")) return;
+
+    Result rc = fsFsCleanDirectoryRecursively(sd, "/VersionForge/dlc");
+    if (R_FAILED(rc)) {
+        rc = fsFsDeleteDirectoryRecursively(sd, "/VersionForge/dlc");
+        fsFsCreateDirectory(sd, "/VersionForge/dlc");
+    }
+
+    update_files_scan();
+    for (int i = 0; i < g_apps.count; i++) app_entry_refresh(&g_apps.entries[i]);
+
+    u64 free_after = 0;
+    content_sd_free_space(&free_after);
+    char freed_s[32];
+    ui_format_size(free_after > free_before ? free_after - free_before : 0, freed_s, sizeof(freed_s));
+
+    if (R_SUCCEEDED(rc)) {
+        snprintf(g_sd_message, sizeof(g_sd_message),
+            COLOR_GREEN "Cleaned /VersionForge/dlc/ (freed %s)." COLOR_RESET, freed_s);
+    } else {
+        explain(SD_TITLE, "Couldn't clean /VersionForge/dlc/",
+            "Native FS returned error %04u-%04u.", 2000 + R_MODULE(rc), R_DESCRIPTION(rc));
+    }
+}
+
 static void show_sd_card(void) {
     static const char *items[MAX_SD_ITEMS];
     static char labels[MAX_SD_ITEMS][256];
@@ -1510,14 +1565,22 @@ static void show_sd_card(void) {
         Menu m = {
             .title = SD_TITLE, .items = items, .count = g_sd_count, .sel = sel,
             .tabs = TABS_SD, .info = sd_header,
-            .hints = g_sd_count ? BTN_A " Delete      " BTN_Y " Sort by game / size      " BTN_B " Back" : BTN_B " Back",
-            .buttons = HidNpadButton_Y,
+            .hints = g_sd_count ? BTN_A " Delete   " BTN_X " Clean dlc/   " BTN_Y " Sort   " BTN_B " Back"
+                                : BTN_X " Clean dlc/      " BTN_B " Back",
+            .buttons = HidNpadButton_Y | HidNpadButton_X,
         };
         u64 btn = menu_run(&m);
         sel = m.sel;
         g_sd_message[0] = '\0';
 
-        if (btn == HidNpadButton_Y) {
+        if (btn == HidNpadButton_X) {
+            sd_clean_dlc_folder();
+            ui_screen(SD_TITLE);
+            ui_note("Reading your SD card...");
+            ui_present();
+            sd_collect();
+            sel = 0;
+        } else if (btn == HidNpadButton_Y) {
             g_sd_by_game = !g_sd_by_game;
             qsort(g_sd, g_sd_count, sizeof(SdItem), sd_compare);
             sel = 0;
