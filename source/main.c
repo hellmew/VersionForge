@@ -731,6 +731,87 @@ static void do_save_update_nsp(AppEntry *app) {
     ui_wait_ok();
 }
 
+// Saves the game's installed base Application (including Compacted Game-Key Card bases) as a
+// single .nsp file in GAME_FILES_PATH/ without removing it from the console.
+static void do_save_base_nsp(AppEntry *app) {
+    if (!app->base_installed) {
+        explain(app->name, "Save base game to SD card (.nsp)",
+            "The base game isn't installed in system memory or on the SD card.\n\n"
+            "For a regular physical game card, the base game already lives on the card\n"
+            "itself, so you only need to save its update.");
+        return;
+    }
+
+    u64 size = 0, free_space = 0;
+    bool compacted = false;
+    if (R_FAILED(content_base_size(app->application_id, &size, &compacted))) {
+        explain(app->name, "Save base game to SD card (.nsp)",
+            "The installed base game metadata couldn't be read from storage.");
+        return;
+    }
+
+    char size_text[32], free_text[32];
+    ui_format_size(size, size_text, sizeof(size_text));
+    if (R_SUCCEEDED(content_sd_free_space(&free_space)) && free_space < size + 16 * 1024 * 1024) {
+        ui_format_size(free_space, free_text, sizeof(free_text));
+        explain(app->name, "Not enough free space",
+            "There isn't enough free space on your SD card to save the base game.\n"
+            "It needs %s, but only %s is free.\n\n"
+            "Free up space on the SD card, then try again.", size_text, free_text);
+        return;
+    }
+
+    ui_screen(app->name);
+    heading("Save base game as .nsp?");
+    ui_printf("Base game " COLOR_MUTED "(%s%s)" COLOR_RESET " is saved as an .nsp file in\n",
+        size_text, compacted ? ", Compacted / Game-Key Card" : "");
+    ui_text(GAME_FILES_PATH "/. The game stays installed on the console.");
+    ui_printf("\n");
+    if (compacted) {
+        ui_note("This is a Compacted base (typical for Game-Key Cards): its main data is in");
+        ui_note("the update. Save the update .nsp too so both can be restored offline.");
+    } else {
+        ui_note("No ticket is copied: restores on this console or with your Game-Key Card.");
+    }
+    if (!ui_confirm("Save .nsp", "Cancel")) return;
+
+    ui_screen(app->name);
+    heading("Saving the base game (.nsp)");
+    ui_footer(COLOR_MUTED "Please don't close VersionForge or turn off the console.", NULL);
+    ui_step_start(SAVE_GAME_STEP_LABEL);
+
+    char saved_path[256];
+    bool saved_compacted = false;
+    Result rc = content_save_base_nsp(app->application_id, has_name(app) ? app->name : NULL,
+        saved_path, sizeof(saved_path), &saved_compacted);
+    ui_step_done(SAVE_GAME_STEP_LABEL, R_SUCCEEDED(rc) || rc == CONTENT_RC_ALREADY_SAVED);
+
+    update_files_scan();
+    app_entry_refresh(app);
+
+    const char *shown_path = !strncmp(saved_path, "sdmc:", 5) ? saved_path + 5 : saved_path;
+    ui_printf("\n");
+    if (rc == CONTENT_RC_ALREADY_SAVED) {
+        ui_text("This base game .nsp is already on your SD card:");
+        ui_printf("%s\n", shown_path);
+    } else if (rc == CONTENT_RC_NO_SPACE) {
+        ui_error("There isn't enough free space on your SD card.");
+        ui_text("Free up space on the SD card, then try again.");
+    } else if (R_FAILED(rc)) {
+        ui_error("The base game .nsp couldn't be saved.");
+        ui_text("Nothing on the console was changed, so you can try again.");
+        ui_error_code(rc);
+    } else {
+        ui_success("Done! Base game saved as .nsp:");
+        ui_printf("%s\n", shown_path);
+        if (saved_compacted)
+            ui_note("Compacted base saved (with meta_record.bin). Keep it with the update .nsp.");
+        else
+            ui_note("Includes .cnmt.xml with SHA-256 hashes.");
+    }
+    ui_wait_ok();
+}
+
 // Copies the game's installed DLC to DLC_FILES_PATH, where "Install DLC from SD card" finds it.
 static void do_save_dlc(AppEntry *app) {
     static UpdateList dlc;
@@ -1079,7 +1160,7 @@ static void game_info(void *ctx) {
 
 enum {
     ACT_DOWNGRADE, ACT_RESTORE, ACT_INSTALL, ACT_SAVE_UPDATE, ACT_INSTALL_DLC, ACT_SAVE_DLC,
-    ACT_INSTALL_GAME, ACT_FIX, ACT_HIDE_NOTICE, ACT_DETAILS, ACT_COUNT
+    ACT_INSTALL_GAME, ACT_SAVE_GAME, ACT_FIX, ACT_HIDE_NOTICE, ACT_DETAILS, ACT_COUNT
 };
 
 static const char *const action_names[ACT_COUNT] = {
@@ -1090,6 +1171,7 @@ static const char *const action_names[ACT_COUNT] = {
     "Install DLC from SD card",
     "Save DLC to SD card",
     "Install this game from SD card",
+    "Save base game to SD card (.nsp)",
     "Let this version start",
     "Hide the update notice",
     "Details",
@@ -1110,6 +1192,7 @@ static void show_game(AppEntry *app) {
             [ACT_INSTALL_DLC]  = app->dlc_file_count > 0 && app->content_found,
             [ACT_SAVE_DLC]     = app->dlc_installed > 0,
             [ACT_INSTALL_GAME] = app->game_file_count > 0 && !app->base_installed,
+            [ACT_SAVE_GAME]    = app->base_installed,
             [ACT_FIX]          = app_needs_launch_fix(app),
             [ACT_HIDE_NOTICE]  = app_update_offered(app),
             [ACT_DETAILS]      = true,
@@ -1140,6 +1223,7 @@ static void show_game(AppEntry *app) {
             case ACT_INSTALL_DLC: do_install(app, UPDATE_KIND_DLC); break;
             case ACT_SAVE_DLC: do_save_dlc(app); break;
             case ACT_INSTALL_GAME: do_install(app, UPDATE_KIND_GAME); break;
+            case ACT_SAVE_GAME: do_save_base_nsp(app); break;
             case ACT_FIX: do_launch_fix(app); break;
             case ACT_HIDE_NOTICE: do_hide_notice(app, false); break;
             case ACT_DETAILS: do_details(app); break;

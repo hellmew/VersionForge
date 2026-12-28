@@ -1319,6 +1319,35 @@ Result content_install_update(u64 application_id, const UpdateSource *src, bool 
         }
     }
 
+    // When a Compacted base game (e.g. a Game-Key Card base saved by VersionForge) includes
+    // its exact NCM meta_record.bin, validate it and use its content list and attributes so
+    // the Compacted base installs cleanly without requiring the omitted base Program NCA.
+    void *saved_mr = NULL;
+    size_t saved_mr_size = 0;
+    bool use_saved_mr = false;
+    if (R_SUCCEEDED(rc) && h->type == NcmContentMetaType_Application) {
+        const SourceFile *mr_file = update_source_find(src, "meta_record.bin");
+        if (mr_file && R_SUCCEEDED(update_source_read(src, mr_file, &saved_mr, &saved_mr_size)) &&
+            saved_mr_size >= sizeof(NcmContentMetaHeader)) {
+            NcmContentMetaHeader mh_chk;
+            memcpy(&mh_chk, saved_mr, sizeof(mh_chk));
+            size_t infos_off = sizeof(NcmContentMetaHeader) + mh_chk.extended_header_size;
+            size_t need_sz = infos_off + (size_t)mh_chk.content_count * sizeof(NcmContentInfo) +
+                             (size_t)mh_chk.content_meta_count * sizeof(NcmContentMetaInfo);
+            if (mh_chk.content_count > 0 && mh_chk.content_count <= MAX_CONTENT_INFOS && need_sz <= saved_mr_size) {
+                bool has_our_meta = false;
+                for (u16 i = 0; i < mh_chk.content_count; i++) {
+                    NcmContentInfo ci;
+                    memcpy(&ci, (const u8 *)saved_mr + infos_off + (size_t)i * sizeof(NcmContentInfo), sizeof(ci));
+                    if (ci.content_type == NcmContentType_Meta &&
+                        !memcmp(&ci.content_id, &meta_id, sizeof(meta_id)))
+                        has_our_meta = true;
+                }
+                if (has_our_meta) use_saved_mr = true;
+            }
+        }
+    }
+
     // The metadata itself comes first in the record, as the console's own installs do.
     if (R_SUCCEEDED(rc)) {
         NcmContentInfo *mi = &infos[count++];
@@ -1330,14 +1359,28 @@ Result content_install_update(u64 application_id, const UpdateSource *src, bool 
         mi->content_type = NcmContentType_Meta;
     }
 
-    // Delta fragments only patch older updates in place; installs leave them out.
-    for (u16 i = 0; R_SUCCEEDED(rc) && i < h->content_count; i++) {
-        NcmContentInfo ci;
-        memcpy(&ci, m + info_off + (size_t)i * PACKAGED_INFO_SIZE + PACKAGED_INFO_HASH_SIZE, sizeof(ci));
-        if (ci.content_type == NcmContentType_DeltaFragment) continue;
-        if (!memcmp(&ci.content_id, &meta_id, sizeof(meta_id))) continue;
-        if (count >= MAX_CONTENT_INFOS) { rc = RC_NO_MEM; break; }
-        infos[count++] = ci;
+    if (use_saved_mr) {
+        NcmContentMetaHeader mh_chk;
+        memcpy(&mh_chk, saved_mr, sizeof(mh_chk));
+        size_t infos_off = sizeof(NcmContentMetaHeader) + mh_chk.extended_header_size;
+        for (u16 i = 0; R_SUCCEEDED(rc) && i < mh_chk.content_count; i++) {
+            NcmContentInfo ci;
+            memcpy(&ci, (const u8 *)saved_mr + infos_off + (size_t)i * sizeof(NcmContentInfo), sizeof(ci));
+            if (ci.content_type == NcmContentType_DeltaFragment) continue;
+            if (!memcmp(&ci.content_id, &meta_id, sizeof(meta_id))) continue;
+            if (count >= MAX_CONTENT_INFOS) { rc = RC_NO_MEM; break; }
+            infos[count++] = ci;
+        }
+    } else {
+        // Delta fragments only patch older updates in place; installs leave them out.
+        for (u16 i = 0; R_SUCCEEDED(rc) && i < h->content_count; i++) {
+            NcmContentInfo ci;
+            memcpy(&ci, m + info_off + (size_t)i * PACKAGED_INFO_SIZE + PACKAGED_INFO_HASH_SIZE, sizeof(ci));
+            if (ci.content_type == NcmContentType_DeltaFragment) continue;
+            if (!memcmp(&ci.content_id, &meta_id, sizeof(meta_id))) continue;
+            if (count >= MAX_CONTENT_INFOS) { rc = RC_NO_MEM; break; }
+            infos[count++] = ci;
+        }
     }
 
     for (s32 i = 1; R_SUCCEEDED(rc) && i < count; i++) {
@@ -1376,27 +1419,36 @@ Result content_install_update(u64 application_id, const UpdateSource *src, bool 
     // NCM's record: header, extended header, content infos, content meta infos, extended data.
     size_t record_size = 0;
     if (R_SUCCEEDED(rc)) {
-        record_size = sizeof(NcmContentMetaHeader) + h->extended_header_size + count * sizeof(NcmContentInfo)
-            + (data_off - cmi_off) + ext_data_size;
-        record = calloc(1, record_size);
-        if (!record) rc = RC_NO_MEM;
+        if (use_saved_mr) {
+            record_size = saved_mr_size;
+            record = malloc(record_size);
+            if (!record) rc = RC_NO_MEM;
+            else memcpy(record, saved_mr, record_size);
+        } else {
+            record_size = sizeof(NcmContentMetaHeader) + h->extended_header_size + count * sizeof(NcmContentInfo)
+                + (data_off - cmi_off) + ext_data_size;
+            record = calloc(1, record_size);
+            if (!record) rc = RC_NO_MEM;
+        }
     }
     if (R_SUCCEEDED(rc)) {
-        // Byte 7 of NcmContentMetaHeader is ContentMetaPlatform on HOS 17.0.0+
-        // (still named storage_id in libnx/libounce), 0 for Switch 1 and 1 for Switch 2.
-        NcmContentMetaHeader mh = {
-            .extended_header_size = h->extended_header_size,
-            .content_count = (u16)count,
-            .content_meta_count = h->content_meta_count,
-            .attributes = h->attributes,
-            .storage_id = h->platform,
-        };
-        u8 *p = record;
-        memcpy(p, &mh, sizeof(mh));                           p += sizeof(mh);
-        memcpy(p, m + ext_off, h->extended_header_size);      p += h->extended_header_size;
-        memcpy(p, infos, count * sizeof(NcmContentInfo));     p += count * sizeof(NcmContentInfo);
-        memcpy(p, m + cmi_off, data_off - cmi_off);           p += data_off - cmi_off;
-        memcpy(p, m + data_off, ext_data_size);
+        if (!use_saved_mr) {
+            // Byte 7 of NcmContentMetaHeader is ContentMetaPlatform on HOS 17.0.0+
+            // (still named storage_id in libnx/libounce), 0 for Switch 1 and 1 for Switch 2.
+            NcmContentMetaHeader mh = {
+                .extended_header_size = h->extended_header_size,
+                .content_count = (u16)count,
+                .content_meta_count = h->content_meta_count,
+                .attributes = h->attributes,
+                .storage_id = h->platform,
+            };
+            u8 *p = record;
+            memcpy(p, &mh, sizeof(mh));                           p += sizeof(mh);
+            memcpy(p, m + ext_off, h->extended_header_size);      p += h->extended_header_size;
+            memcpy(p, infos, count * sizeof(NcmContentInfo));     p += count * sizeof(NcmContentInfo);
+            memcpy(p, m + cmi_off, data_off - cmi_off);           p += data_off - cmi_off;
+            memcpy(p, m + data_off, ext_data_size);
+        }
 
         if (lower_record_sysver(record, record_size, h->type, &res->fw_from, &res->fw_to))
             res->fw_lowered = true;
@@ -1424,6 +1476,7 @@ Result content_install_update(u64 application_id, const UpdateSource *src, bool 
             ncmContentMetaDatabaseCommit(&s->db);
         }
     }
+    free(saved_mr);
     free(record);
     free(meta);
 
@@ -1569,17 +1622,19 @@ static const char *xml_content_type_name(u8 ctype) {
     }
 }
 
-static size_t build_cnmt_xml(char *out, size_t cap, u64 application_id, const UpdateEntry *entry,
+static size_t build_cnmt_xml(char *out, size_t cap, u64 application_id, const NcmContentMetaKey *key,
                              const NcmContentInfo *infos, const s64 *sizes,
                              const u8 hashes[][SHA256_HASH_SIZE], s32 count) {
+    const bool is_app = key->type == NcmContentMetaType_Application;
     size_t pos = 0;
     int n = snprintf((out && cap > pos) ? out + pos : NULL, cap > pos ? cap - pos : 0,
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
         "<ContentMeta>\n"
-        "  <Type>Patch</Type>\n"
+        "  <Type>%s</Type>\n"
         "  <Id>0x%016lx</Id>\n"
         "  <Version>%u</Version>\n",
-        (unsigned long)entry->key.id, entry->key.version);
+        is_app ? "Application" : "Patch",
+        (unsigned long)key->id, key->version);
     if (n < 0) return 0;
     pos += (size_t)n;
 
@@ -1602,10 +1657,16 @@ static size_t build_cnmt_xml(char *out, size_t cap, u64 application_id, const Up
         pos += (size_t)n;
     }
 
+    if (!is_app) {
+        n = snprintf((out && cap > pos) ? out + pos : NULL, cap > pos ? cap - pos : 0,
+            "  <OriginalId>0x%016lx</OriginalId>\n",
+            (unsigned long)application_id);
+        if (n < 0) return 0;
+        pos += (size_t)n;
+    }
+
     n = snprintf((out && cap > pos) ? out + pos : NULL, cap > pos ? cap - pos : 0,
-        "  <OriginalId>0x%016lx</OriginalId>\n"
-        "</ContentMeta>\n",
-        (unsigned long)application_id);
+        "</ContentMeta>\n");
     if (n < 0) return 0;
     pos += (size_t)n;
     return pos;
@@ -1641,48 +1702,81 @@ static void safe_nsp_name(const char *name, char *out, size_t out_size) {
     out[n] = '\0';
 }
 
-static void update_nsp_path(const UpdateEntry *entry, const char *game_name, char *out, size_t out_size) {
+static void title_nsp_path(const char *dest_dir, const NcmContentMetaKey *key, const char *game_name,
+                           char *out, size_t out_size) {
     char safe[72] = "";
     if (game_name) safe_nsp_name(game_name, safe, sizeof(safe));
     if (safe[0])
-        snprintf(out, out_size, UPDATE_FILES_PATH "/%s [%016lX][v%u].nsp",
-            safe, entry->key.id, entry->key.version);
+        snprintf(out, out_size, "%s/%s [%016lX][v%u].nsp",
+            dest_dir, safe, key->id, key->version);
     else
-        snprintf(out, out_size, UPDATE_FILES_PATH "/[%016lX][v%u].nsp",
-            entry->key.id, entry->key.version);
+        snprintf(out, out_size, "%s/[%016lX][v%u].nsp",
+            dest_dir, key->id, key->version);
 }
 
-Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, const char *game_name,
-                               char *out_path, size_t out_path_size) {
+#define META_ATTR_COMPACTED 0x04u
+
+static Result save_title_nsp(u64 application_id, Storage *s, const NcmContentMetaKey *key,
+                             const char *dest_dir, const char *game_name, const char *step_label,
+                             bool allow_compacted, char *out_path, size_t out_path_size,
+                             bool *out_compacted) {
     if (out_path && out_path_size) out_path[0] = '\0';
-    Storage *s = get_storage(entry->storage);
+    if (out_compacted) *out_compacted = false;
     if (!s) return RC_NOT_FOUND;
 
     char nsp_path[256];
-    update_nsp_path(entry, game_name, nsp_path, sizeof(nsp_path));
+    title_nsp_path(dest_dir, key, game_name, nsp_path, sizeof(nsp_path));
     if (out_path && out_path_size) snprintf(out_path, out_path_size, "%s", nsp_path);
 
     struct stat st;
     if (stat(nsp_path, &st) == 0 && st.st_size > 0) return CONTENT_RC_ALREADY_SAVED;
 
+    // Check if the installed record is Compacted (e.g. a Game-Key Card base whose Program NCA
+    // lives in the Patch instead). If so, embed meta_record.bin so VersionForge can restore it.
+    u8 *mr_buf = NULL;
+    u64 mr_size = 0;
+    bool compacted = false;
+    if (allow_compacted) {
+        u64 sz = 0;
+        if (R_SUCCEEDED(ncmContentMetaDatabaseGetSize(&s->db, &sz, key)) &&
+            sz >= sizeof(NcmContentMetaHeader) && sz <= 0x10000) {
+            mr_buf = malloc((size_t)sz);
+            if (!mr_buf) return RC_NO_MEM;
+            u64 got = 0;
+            if (R_SUCCEEDED(ncmContentMetaDatabaseGet(&s->db, key, &got, mr_buf, sz)) && got == sz) {
+                NcmContentMetaHeader mh;
+                memcpy(&mh, mr_buf, sizeof(mh));
+                compacted = (mh.attributes & META_ATTR_COMPACTED) != 0;
+                mr_size = got;
+            }
+            if (!compacted) { free(mr_buf); mr_buf = NULL; mr_size = 0; }
+        }
+    }
+
     NcmContentInfo all_infos[MAX_CONTENT_INFOS];
     s32 all_count = 0;
-    Result rc = ncmContentMetaDatabaseListContentInfo(&s->db, &all_count, all_infos, MAX_CONTENT_INFOS, &entry->key, 0);
-    if (R_FAILED(rc)) return rc;
+    Result rc = ncmContentMetaDatabaseListContentInfo(&s->db, &all_count, all_infos, MAX_CONTENT_INFOS, key, 0);
+    if (R_FAILED(rc)) { free(mr_buf); return rc; }
 
     NcmContentInfo infos[MAX_CONTENT_INFOS];
     s64 sizes[MAX_CONTENT_INFOS];
-    char names[MAX_CONTENT_INFOS + 1][48];
+    char names[MAX_CONTENT_INFOS + 2][48];
     s32 nca_count = 0;
     s32 meta_idx = -1;
     u64 total_nca_bytes = 0;
 
     for (s32 i = 0; i < all_count && nca_count < MAX_CONTENT_INFOS; i++) {
         if (all_infos[i].content_type == NcmContentType_DeltaFragment) continue;
+        bool has = false;
+        if (R_FAILED(ncmContentStorageHas(&s->cs, &has, &all_infos[i].content_id)) || !has) {
+            if (allow_compacted) continue;
+            free(mr_buf);
+            return RC_NOT_FOUND;
+        }
         s64 sz = 0;
         rc = ncmContentStorageGetSizeFromContentId(&s->cs, &sz, &all_infos[i].content_id);
-        if (R_FAILED(rc)) return rc;
-        if (sz <= 0) return RC_IO;
+        if (R_FAILED(rc)) { free(mr_buf); return rc; }
+        if (sz <= 0) { free(mr_buf); return RC_IO; }
 
         char base[64];
         nca_name(&all_infos[i].content_id, base, sizeof(base));
@@ -1694,34 +1788,42 @@ Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, con
         total_nca_bytes += (u64)sz;
         nca_count++;
     }
-    if (meta_idx < 0 || nca_count == 0) return RC_NOT_FOUND;
+    if (meta_idx < 0 || nca_count == 0) { free(mr_buf); return RC_NOT_FOUND; }
+    if (out_compacted) *out_compacted = compacted;
 
-    // Append <meta_id>.cnmt.xml as the last entry in the PFS0 container.
+    // Append <meta_id>.cnmt.xml (and meta_record.bin for Compacted bases) to the PFS0 container.
+    s32 extra_files = 1;
     char meta_base[64];
     nca_name(&infos[meta_idx].content_id, meta_base, sizeof(meta_base));
     snprintf(names[nca_count], sizeof(names[nca_count]), "%.32s.cnmt.xml", meta_base);
+    if (mr_buf && mr_size > 0) {
+        snprintf(names[nca_count + 1], sizeof(names[nca_count + 1]), "meta_record.bin");
+        extra_files = 2;
+    }
 
-    const s32 total_files = nca_count + 1;
-    const size_t xml_size = build_cnmt_xml(NULL, 0, application_id, entry, infos, sizes, NULL, nca_count);
-    if (xml_size == 0 || xml_size > 256 * 1024) return RC_IO;
+    const s32 total_files = nca_count + extra_files;
+    const size_t xml_size = build_cnmt_xml(NULL, 0, application_id, key, infos, sizes, NULL, nca_count);
+    if (xml_size == 0 || xml_size > 256 * 1024) { free(mr_buf); return RC_IO; }
 
     // Build PFS0 header, entry table, and 0x20-aligned string table.
     size_t raw_strtab = 0;
     for (s32 i = 0; i < total_files; i++) raw_strtab += strlen(names[i]) + 1;
     const size_t strtab_size = (raw_strtab + 0x1Fu) & ~(size_t)0x1Fu;
     const size_t pfs0_header_size = sizeof(Pfs0Header) + (size_t)total_files * sizeof(Pfs0Entry) + strtab_size;
-    const u64 total_nsp_size = (u64)pfs0_header_size + total_nca_bytes + (u64)xml_size;
+    const u64 total_nsp_size = (u64)pfs0_header_size + total_nca_bytes + (u64)xml_size + mr_size;
 
     u64 sd_free = 0;
-    if (R_SUCCEEDED(content_sd_free_space(&sd_free)) && sd_free < total_nsp_size + (16ULL << 20))
+    if (R_SUCCEEDED(content_sd_free_space(&sd_free)) && sd_free < total_nsp_size + (16ULL << 20)) {
+        free(mr_buf);
         return CONTENT_RC_NO_SPACE;
+    }
 
     u8 *pfs0_hdr = calloc(1, pfs0_header_size);
     char *xml_buf = malloc(xml_size + 1);
     u8 *buf = malloc(NCA_READ_BUFFER_SIZE);
     u8 (*hashes)[SHA256_HASH_SIZE] = calloc((size_t)nca_count, SHA256_HASH_SIZE);
     if (!pfs0_hdr || !xml_buf || !buf || !hashes) {
-        free(pfs0_hdr); free(xml_buf); free(buf); free(hashes);
+        free(mr_buf); free(pfs0_hdr); free(xml_buf); free(buf); free(hashes);
         return RC_NO_MEM;
     }
 
@@ -1738,7 +1840,8 @@ Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, con
     u64 data_off = 0;
     u32 name_off = 0;
     for (s32 i = 0; i < total_files; i++) {
-        u64 fsz = (i < nca_count) ? (u64)sizes[i] : (u64)xml_size;
+        u64 fsz = (i < nca_count) ? (u64)sizes[i]
+                : (i == nca_count) ? (u64)xml_size : mr_size;
         entries[i].data_offset = data_off;
         entries[i].file_size = fsz;
         entries[i].name_offset = name_off;
@@ -1749,10 +1852,10 @@ Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, con
         name_off += (u32)nlen;
     }
 
-    ensure_dirs(UPDATE_FILES_PATH);
+    ensure_dirs(dest_dir);
     FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
     if (!sd) {
-        free(pfs0_hdr); free(xml_buf); free(buf); free(hashes);
+        free(mr_buf); free(pfs0_hdr); free(xml_buf); free(buf); free(hashes);
         return RC_NOT_FOUND;
     }
 
@@ -1796,16 +1899,22 @@ Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, con
             off += (s64)chunk;
             write_off += (s64)chunk;
             done += chunk;
-            ui_progress(SAVE_UPDATE_STEP_LABEL, done, total_nca_bytes);
+            ui_progress(step_label, done, total_nca_bytes);
         }
         if (R_SUCCEEDED(rc)) sha256ContextGetHash(&sha, hashes[i]);
     }
 
     if (R_SUCCEEDED(rc)) {
-        size_t actual_xml = build_cnmt_xml(xml_buf, xml_size + 1, application_id, entry,
+        size_t actual_xml = build_cnmt_xml(xml_buf, xml_size + 1, application_id, key,
                                            infos, sizes, hashes, nca_count);
         if (actual_xml != xml_size) rc = RC_IO;
-        else rc = sd_write_retry(&f, write_off, xml_buf, xml_size);
+        else {
+            rc = sd_write_retry(&f, write_off, xml_buf, xml_size);
+            write_off += (s64)xml_size;
+        }
+    }
+    if (R_SUCCEEDED(rc) && mr_buf && mr_size > 0) {
+        rc = sd_write_retry(&f, write_off, mr_buf, (size_t)mr_size);
     }
 
     if (file_open) {
@@ -1818,9 +1927,72 @@ Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, con
     }
     if (R_FAILED(rc)) fsFsDeleteFile(sd, fs_part);
 
+    free(mr_buf);
     free(pfs0_hdr);
     free(xml_buf);
     free(buf);
     free(hashes);
     return rc;
+}
+
+Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, const char *game_name,
+                               char *out_path, size_t out_path_size) {
+    return save_title_nsp(application_id, get_storage(entry->storage), &entry->key,
+                          UPDATE_FILES_PATH, game_name, SAVE_UPDATE_STEP_LABEL,
+                          false, out_path, out_path_size, NULL);
+}
+
+Result content_base_size(u64 application_id, u64 *out_bytes, bool *out_compacted) {
+    if (out_bytes) *out_bytes = 0;
+    if (out_compacted) *out_compacted = false;
+
+    NcmContentMetaKey key;
+    NcmStorageId sid;
+    Result rc = content_get_latest_key(application_id, &key, &sid);
+    if (R_FAILED(rc)) return rc;
+    Storage *s = get_storage(sid);
+    if (!s) return RC_NOT_FOUND;
+
+    u64 mr_sz = 0;
+    if (out_compacted && R_SUCCEEDED(ncmContentMetaDatabaseGetSize(&s->db, &mr_sz, &key)) &&
+        mr_sz >= sizeof(NcmContentMetaHeader) && mr_sz <= 0x10000) {
+        u8 *mr = malloc((size_t)mr_sz);
+        if (mr) {
+            u64 got = 0;
+            if (R_SUCCEEDED(ncmContentMetaDatabaseGet(&s->db, &key, &got, mr, mr_sz)) && got == mr_sz) {
+                NcmContentMetaHeader mh;
+                memcpy(&mh, mr, sizeof(mh));
+                *out_compacted = (mh.attributes & META_ATTR_COMPACTED) != 0;
+            }
+            free(mr);
+        }
+    }
+
+    NcmContentInfo infos[MAX_CONTENT_INFOS];
+    s32 count = 0;
+    rc = ncmContentMetaDatabaseListContentInfo(&s->db, &count, infos, MAX_CONTENT_INFOS, &key, 0);
+    if (R_FAILED(rc)) return rc;
+
+    u64 total = 0;
+    for (s32 i = 0; i < count; i++) {
+        if (infos[i].content_type == NcmContentType_DeltaFragment) continue;
+        bool has = false;
+        if (R_FAILED(ncmContentStorageHas(&s->cs, &has, &infos[i].content_id)) || !has) continue;
+        s64 sz = 0;
+        if (R_SUCCEEDED(ncmContentStorageGetSizeFromContentId(&s->cs, &sz, &infos[i].content_id)) && sz > 0)
+            total += (u64)sz;
+    }
+    if (out_bytes) *out_bytes = total;
+    return 0;
+}
+
+Result content_save_base_nsp(u64 application_id, const char *game_name,
+                             char *out_path, size_t out_path_size, bool *out_compacted) {
+    NcmContentMetaKey key;
+    NcmStorageId sid;
+    Result rc = content_get_latest_key(application_id, &key, &sid);
+    if (R_FAILED(rc)) return rc;
+    return save_title_nsp(application_id, get_storage(sid), &key,
+                          GAME_FILES_PATH, game_name, SAVE_GAME_STEP_LABEL,
+                          true, out_path, out_path_size, out_compacted);
 }

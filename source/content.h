@@ -38,6 +38,7 @@ static inline bool dlc_belongs_to(u64 dlc_id, u64 application_id) {
 #define RESTORE_STEP_LABEL "Reinstalling the update"
 #define INSTALL_STEP_LABEL "Installing from your SD card"
 #define SAVE_UPDATE_STEP_LABEL "Saving the update (.nsp) to your SD card"
+#define SAVE_GAME_STEP_LABEL "Saving the base game (.nsp) to your SD card"
 #define SAVE_DLC_STEP_LABEL "Saving the DLC to your SD card"
 
 // Returned by content_restore_update when the target storage is too full.
@@ -114,6 +115,14 @@ Result content_install_update(u64 application_id, const UpdateSource *src, bool 
 // with VersionForge and PC tools (including ShareBridge). Writes out_path when non-NULL.
 Result content_save_update_nsp(u64 application_id, const UpdateEntry *entry, const char *game_name,
                                char *out_path, size_t out_path_size);
+
+// Saves an installed base game (Application, including Compacted Game-Key Card bases) as a
+// single .nsp (PFS0) file in GAME_FILES_PATH/ without removing it from the console.
+// When the installed base is Compacted (e.g. GKC), embeds meta_record.bin so VersionForge can
+// restore the exact Compacted NCM record offline even after the game is deleted.
+Result content_save_base_nsp(u64 application_id, const char *game_name,
+                             char *out_path, size_t out_path_size, bool *out_compacted);
+Result content_base_size(u64 application_id, u64 *out_bytes, bool *out_compacted);
 
 // The game's DLC installed on the console (system memory and SD card).
 Result content_list_dlc(u64 application_id, UpdateList *out);
